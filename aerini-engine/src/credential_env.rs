@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::fmt;
 
 pub const ENV_PREFIX: &str = "AERINI_CRED_";
 
@@ -85,13 +86,24 @@ pub fn validate_mapping(mapping: &HashMap<String, String>) -> Result<(), String>
     Ok(())
 }
 
-/// What reading one variable found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What reading one variable found. `Debug` never prints the value.
+#[derive(Clone, PartialEq, Eq)]
 pub enum EnvLookup {
     Value(String),
     NotSet,
     Empty,
     NotUnicode,
+}
+
+impl fmt::Debug for EnvLookup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EnvLookup::Value(_) => f.write_str("Value([redacted])"),
+            EnvLookup::NotSet => f.write_str("NotSet"),
+            EnvLookup::Empty => f.write_str("Empty"),
+            EnvLookup::NotUnicode => f.write_str("NotUnicode"),
+        }
+    }
 }
 
 pub fn lookup_env(name: &str) -> EnvLookup {
@@ -155,6 +167,13 @@ mod tests {
         assert!(err.contains("'one'") && err.contains("'two'"), "{err}");
         m.insert("two".to_string(), "AERINI_CRED_OTHER".to_string());
         assert!(validate_mapping(&m).is_ok());
+    }
+
+    #[test]
+    fn debug_output_never_contains_the_value() {
+        let shown = format!("{:?}", EnvLookup::Value("s3cr3t-value".into()));
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert_eq!(format!("{:?}", EnvLookup::NotSet), "NotSet");
     }
 
     #[test]

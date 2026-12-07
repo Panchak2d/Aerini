@@ -8,6 +8,7 @@
 //! - The set of entry nodes (no incoming edge and not an `on_failure` target).
 //!
 //! Errors returned by `build()`:
+//! - [`crate::error::EngineError::DuplicateNodeId`] — two nodes share an ID.
 //! - [`crate::error::EngineError::CycleDetected`] — workflow has a cycle.
 //! - [`crate::error::EngineError::UnknownNodeReference`] — an edge references a node ID
 //!   that does not exist in `workflow.nodes`.
@@ -56,6 +57,9 @@ impl ExecutionGraph {
         let mut index_map: HashMap<String, NodeIndex> = HashMap::new();
 
         for node in &workflow.nodes {
+            if index_map.contains_key(&node.id) {
+                return Err(EngineError::DuplicateNodeId(node.id.clone()));
+            }
             let idx = graph.add_node(node.id.clone());
             index_map.insert(node.id.clone(), idx);
         }
@@ -350,6 +354,18 @@ mod tests {
             ],
         );
         assert!(matches!(ExecutionGraph::build(&wf), Err(EngineError::CycleDetected(_))));
+    }
+
+    #[test]
+    fn two_nodes_with_one_id_are_rejected() {
+        let wf = test_workflow(
+            vec![test_node("a"), test_node("b"), test_node("a")],
+            vec![test_edge("e0", "a", "b", None)],
+        );
+        match ExecutionGraph::build(&wf) {
+            Err(EngineError::DuplicateNodeId(id)) => assert_eq!(id, "a"),
+            other => panic!("expected DuplicateNodeId, got {:?}", other.map(|_| ())),
+        }
     }
 
     #[test]

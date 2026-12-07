@@ -81,7 +81,7 @@ Aerini has no separate top-level list for triggers. Manual Trigger, Schedule, an
 
 | Field | Type | Required | Default / notes |
 |---|---|---|---|
-| `id` | string | Yes | Unique within this workflow, e.g. `"node_abc123"`. |
+| `id` | string | Yes | Unique within this workflow, e.g. `"node_abc123"`. A second node with the same ID makes the run fail before any node starts. |
 | `node_type_id` | string | Yes | Which node implementation to run, e.g. `"http_request"`. See [Nodes Reference](../guide/nodes.md) for every valid value. |
 | `node_type` | string | Yes | One of `"action"`, `"ai"`, `"logic"`, `"utility"`. Controls which palette section the node appears in; has no effect on execution. |
 | `name` | string | Yes | Label shown on the canvas block. |

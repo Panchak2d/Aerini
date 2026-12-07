@@ -129,7 +129,11 @@ impl Node for DatabaseNode {
         match db_type {
             "postgres" | "mysql" => postgres::execute_sqlx(input).await,
             "redis"              => redis::execute_redis(input).await,
-            _                   => sqlite::execute_sqlite(input).await,
+            "sqlite"             => sqlite::execute_sqlite(input).await,
+            other => NodeOutput::failure(NodeError::unrecoverable(
+                "INVALID_CONFIG",
+                format!("db_type must be sqlite, postgres, mysql or redis, got \"{other}\""),
+            )),
         }
     }
 }
@@ -219,7 +223,7 @@ fn skip_ws_and_comments(s: &str) -> &str {
     loop {
         let trimmed = s.trim_start();
         if let Some(after) = trimmed.strip_prefix("--") {
-            let end = after.find('\n').map(|i| i + 1).unwrap_or(after.len());
+            let end = after.find(['\n', '\r']).map(|i| i + 1).unwrap_or(after.len());
             s = &after[end..];
             continue;
         }
@@ -425,7 +429,7 @@ fn scan_for_ambiguous_syntax(query: &str) -> Result<(), ()> {
             b'-' if b.get(i + 1) == Some(&b'-') => match b.get(i + 2) {
                 None => return Ok(()),
                 Some(n) if n.is_ascii_whitespace() => {
-                    match query[i + 2..].find('\n') {
+                    match query[i + 2..].find(['\n', '\r']) {
                         Some(nl) => i += 2 + nl + 1,
                         None => return Ok(()),
                     }
@@ -468,7 +472,11 @@ fn scan_for_ambiguous_syntax(query: &str) -> Result<(), ()> {
 /// writes a copy of the database to any path (the filename may be a bound
 /// parameter, so the inline-value check cannot see it).
 pub(super) fn reject_path_escaping_statement(query: &str) -> Result<(), String> {
-    let (kw, rest) = take_word(query);
+    let mut statement = skip_ws_and_comments(query);
+    while let Some(after) = statement.strip_prefix(';') {
+        statement = skip_ws_and_comments(after);
+    }
+    let (kw, rest) = take_word(statement);
     let blocked = kw.eq_ignore_ascii_case("ATTACH")
         || kw.eq_ignore_ascii_case("DETACH")
         || (kw.eq_ignore_ascii_case("VACUUM") && scan_for_ambiguous_syntax(rest).is_err());
@@ -1207,6 +1215,8 @@ mod scan_tests {
             "SELECT 1 # note",
             "SELECT 1; DELETE FROM t",
             "SELECT \"a\\\"b\" FROM t",
+            "SELECT 1 -- x\r INTO t",
+            "WITH a AS (SELECT 1) -- x\r, d AS (DELETE FROM users RETURNING 1)\n SELECT * FROM d",
         ];
         for q in rejected {
             assert!(enforce_read_only_query(q).is_err(), "should reject: {q}");
@@ -1218,6 +1228,7 @@ mod scan_tests {
         let accepted = [
             "SELECT a, \"b c\" FROM t WHERE x = ? AND y = $1 -- trailing note\n",
             "SELECT 1 /* inline */ FROM t;",
+            "SELECT 1 -- note\r\nFROM t",
             "WITH c AS (SELECT price$ FROM t) SELECT * FROM c;  -- done",
         ];
         for q in accepted {
@@ -1232,11 +1243,13 @@ mod scan_tests {
             "  /* x */ detach database o",
             "VACUUM INTO ?",
             "VACUUM main INTO '/tmp/copy.db'",
+            "; ATTACH DATABASE ? AS y",
+            ";; /* x */ VACUUM INTO ?",
         ];
         for q in rejected {
             assert!(reject_path_escaping_statement(q).is_err(), "should reject: {q}");
         }
-        for q in ["VACUUM", "VACUUM main;", "INSERT INTO t VALUES (1)", "CREATE INDEX i ON t(a)"] {
+        for q in ["VACUUM", "VACUUM main;", ";", "; INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (1)", "CREATE INDEX i ON t(a)"] {
             assert!(reject_path_escaping_statement(q).is_ok(), "should accept: {q}");
         }
     }
@@ -1251,6 +1264,24 @@ mod scan_tests {
         )
         .unwrap_err();
         assert!(err.contains("not allowed"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn unknown_db_type_is_refused_instead_of_running_the_sqlite_path() {
+        use crate::model::{ExecutionContext, NodeInput};
+        use crate::node::Node;
+        let out = super::DatabaseNode
+            .execute(NodeInput {
+                resolved_credentials: std::collections::HashMap::new(),
+                cancel_token: None,
+                node_id: "n1".into(),
+                workflow_id: "w1".into(),
+                execution_id: "e1".into(),
+                input: serde_json::json!({ "db_type": "postgresql", "query": "SELECT 1" }),
+                context: ExecutionContext::default(),
+            })
+            .await;
+        assert_eq!(out.error.expect("must carry NodeError").code, "INVALID_CONFIG");
     }
 
     #[test]

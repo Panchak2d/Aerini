@@ -27,6 +27,8 @@ const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
 /// because a large model can legitimately take hours.
 const PULL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_LINE_BYTES: usize = 64 * 1024;
+/// A real model has a few dozen layers; more means a broken or hostile server.
+const MAX_PULL_LAYERS: usize = 256;
 const MAX_MODEL_NAME_LEN: usize = 200;
 const MAX_SEGMENT_LEN: usize = 64;
 const MAX_REMOTE_TEXT_CHARS: usize = 300;
@@ -294,6 +296,9 @@ impl PullAggregator {
         if let Some(digest) = v.get("digest").and_then(Value::as_str) {
             let total = v.get("total").and_then(Value::as_u64).unwrap_or(0);
             let completed = v.get("completed").and_then(Value::as_u64).unwrap_or(0);
+            if self.layers.len() >= MAX_PULL_LAYERS && !self.layers.contains_key(digest) {
+                return Err("The server reported too many layers.".to_string());
+            }
             let layer = self.layers.entry(digest.to_string()).or_insert((0, 0));
             layer.0 = layer.0.max(total);
             layer.1 = layer.1.max(completed);
@@ -513,6 +518,17 @@ mod tests {
         assert_eq!(phase(a.fold(r#"{"status":"verifying sha256 digest"}"#).unwrap()).phase, "verifying");
         assert_eq!(phase(a.fold(r#"{"status":"writing manifest"}"#).unwrap()).phase, "finalizing");
         assert!(matches!(a.fold(r#"{"status":"success"}"#).unwrap(), Step::Done));
+    }
+
+    #[test]
+    fn aggregator_fails_past_the_layer_cap_but_keeps_updating_known_layers() {
+        let mut a = PullAggregator::default();
+        let line = |i: usize| format!(r#"{{"status":"pulling x","digest":"sha256:{i}","total":10,"completed":1}}"#);
+        for i in 0..MAX_PULL_LAYERS {
+            assert!(matches!(a.fold(&line(i)).unwrap(), Step::Progress(_)));
+        }
+        assert!(matches!(a.fold(&line(0)).unwrap(), Step::Progress(_)));
+        assert_eq!(a.fold(&line(MAX_PULL_LAYERS)).err().unwrap(), "The server reported too many layers.");
     }
 
     #[test]

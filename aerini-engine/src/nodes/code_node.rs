@@ -53,7 +53,9 @@ const STDIO_BLOCKING: &str = "for (const s of [process.stdout, process.stderr]) 
 /// `module` hands back `createRequire()`, a `require()` that reaches every other entry. `v8` writes
 /// heap snapshots to any path. `inspector` runs code through a debugger session, bypassing
 /// `--disallow-code-generation-from-strings`. The resolve hook judges both the specifier and the
-/// resolved `node:` URL, so alternate spellings cannot slip past a name match.
+/// resolved `node:` URL, so alternate spellings cannot slip past a name match. Every builtin whose id
+/// starts with `_` is blocked as well: `_http_server`, `_http_client`, `_tls_wrap` and the other legacy
+/// aliases load the same network code as `http` and `tls` under another name.
 ///
 /// `fetch`, `WebSocket` and `XMLHttpRequest` are globals that reach the network without an import.
 /// `process.binding()`, `process._linkedBinding()` and `process.dlopen()` return raw internal
@@ -73,7 +75,10 @@ const SANDBOX_PRELUDE: &str = r#"{
     'module', 'v8', 'inspector', 'inspector/promises', 'tls', 'wasi', 'trace_events',
     'sqlite', 'test', 'test/reporters',
   ]);
-  const isBlocked = (id) => blockedModules.has(id.startsWith('node:') ? id.slice(5) : id);
+  const isBlocked = (id) => {
+    const name = id.startsWith('node:') ? id.slice(5) : id;
+    return name.startsWith('_') || blockedModules.has(name);
+  };
   const refusal = (id, how) => new Error(
     `[Aerini sandbox] ${how} of '${id}' is blocked. ` +
     `Filesystem, module-imported network access, subprocess access, CommonJS require() ` +
@@ -128,10 +133,10 @@ const SANDBOX_PROBE_MARKER: &str = "__AERINI_SANDBOX_PROBE__";
 /// failed to hold, as a JSON array. An empty array means the sandbox is enforced on this host.
 const SANDBOX_PROBE: &str = r#"
 const unenforced = [];
-for (const id of ['node:child_process', 'node:fs', 'fs', 'node:module', 'node:net']) {
+for (const id of ['node:child_process', 'node:fs', 'fs', 'node:module', 'node:net', '_http_server', 'node:_tls_wrap']) {
   try { await import(id); unenforced.push('import ' + id); } catch {}
 }
-for (const id of ['node:fs', 'child_process']) {
+for (const id of ['node:fs', 'child_process', '_http_server']) {
   try { process.getBuiltinModule(id); unenforced.push('getBuiltinModule ' + id); } catch {}
 }
 try {
@@ -260,22 +265,21 @@ impl CodeNode {
 {}{}const input   = {};
 const context = {};
 let   __result  = undefined;
+const __exit    = process.exit.bind(process);
+const __finish  = (envelope) => process.stdout.write("\n{marker}" + JSON.stringify(envelope) + "\n", () => __exit());
 
 function output(v) {{ __result = v; }}
 
 // User code runs here
 (async () => {{
   {}
-}})().then(() => {{
-  process.stdout.write("\n{marker}" + JSON.stringify({{ ok: true, result: __result ?? null }}) + "\n");
-}}).catch(err => {{
-  process.stdout.write("\n{marker}" + JSON.stringify({{ ok: false, error: err?.message ?? String(err) }}) + "\n");
-}});
+}})().then(() => __finish({{ ok: true, result: __result ?? null }}))
+  .catch(err => __finish({{ ok: false, error: err?.message ?? String(err) }}));
 "#,
             sandbox_prelude,
             STDIO_BLOCKING,
-            serde_json::to_string(direct_input).unwrap_or_else(|_| "{}".to_string()),
-            serde_json::to_string(name_outputs).unwrap_or_else(|_| "{}".to_string()),
+            js_json_expression(direct_input),
+            js_json_expression(name_outputs),
             code,
         );
 
@@ -327,6 +331,8 @@ function output(v) {{ __result = v; }}
                 }
             }
         } else {
+            #[cfg(target_os = "linux")]
+            super::util::restore_host_library_env(&mut cmd);
             super::util::withhold_server_env(&mut cmd, &input.context.metadata);
         }
         cmd.stdin(Stdio::piped())
@@ -409,6 +415,9 @@ function output(v) {{ __result = v; }}
                     )
                 ));
             }
+            Err(e) if !sandbox_enabled => return NodeOutput::failure(
+                NodeError::unrecoverable("SPAWN_FAILED", format!("Node.js could not be started: {e}."))
+            ),
             Err(e) => return NodeOutput::failure(
                 NodeError::unrecoverable(
                     "SANDBOX_INIT_FAILED",
@@ -498,8 +507,12 @@ function output(v) {{ __result = v; }}
                 let Some((printed, envelope)) = split_result(&stdout, &marker) else {
                     return NodeOutput::failure(if !status.success() {
                         NodeError::unrecoverable("RUNTIME_ERROR",
-                            if stderr.is_empty() { "Code exited with non-zero status".to_string() }
-                            else { stderr }
+                            match (stderr.is_empty(), signal_note(&status)) {
+                                (true, None) => "Code exited with non-zero status".to_string(),
+                                (true, Some(note)) => note,
+                                (false, None) => stderr,
+                                (false, Some(note)) => format!("{stderr}\n{note}"),
+                            }
                         )
                     } else if stdout_cap.truncated {
                         NodeError::unrecoverable("RESULT_TOO_LARGE",
@@ -567,6 +580,33 @@ function output(v) {{ __result = v; }}
     }
 }
 
+/// What ended a process that left no result when a signal stopped it; `None` when it exited by itself
+/// or the platform has no signals. SIGKILL is what RLIMIT_CPU and the out-of-memory killer send.
+fn signal_note(status: &std::process::ExitStatus) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        let signal = status.signal()?;
+        let cause = match signal {
+            9 => " (SIGKILL: most often the CPU time limit or the operating system's out-of-memory killer)",
+            6 => " (SIGABRT: most often Node.js running out of memory)",
+            _ => "",
+        };
+        Some(format!("Code was stopped by signal {signal}{cause}."))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
+}
+
+/// A JavaScript expression that rebuilds `value` with `JSON.parse`. Pasting the JSON as an object literal
+/// would turn a `"__proto__"` key into the object's prototype instead of a property.
+fn js_json_expression(value: &Value) -> String {
+    format!("JSON.parse({})", Value::String(value.to_string()))
+}
+
 /// Splits captured stdout at the last result marker into the text the code printed
 /// and the JSON envelope that follows. `None` when the marker is absent.
 fn split_result<'a>(stdout: &'a str, marker: &str) -> Option<(&'a str, &'a str)> {
@@ -600,44 +640,72 @@ fn resolve_node_bin() -> Result<PathBuf, String> {
     resolve_node_bin_from(std::env::var("AERINI_NODE_BIN").ok(), std::env::current_exe())
 }
 
-/// Cached outcome of `bundled_node_health_check`. A container image or installed
-/// app doesn't repair itself mid-process, so a spawn failure or success is stable
-/// for the process's lifetime — cached once to avoid spawning a subprocess on
-/// every caller (e.g. a polled `/api/health` route).
-static NODE_HEALTH: OnceLock<Result<String, String>> = OnceLock::new();
+/// The version reported by the first successful `bundled_node_health_check`. A failure is not
+/// cached: a hung or briefly unspawnable binary must not keep the health route red after it recovers.
+static NODE_HEALTH: OnceLock<String> = OnceLock::new();
+
+/// How long the version check waits before treating the bundled binary as hung.
+const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Confirms the bundled Node.js runtime actually spawns and reports a version,
 /// beyond just resolving a path for it (`resolve_node_bin` never touches disk).
 /// Returns the reported version on success, or a message describing why the
-/// spawn failed — a resolvable-but-unspawnable binary means the bundle itself
+/// check failed: a resolvable-but-unspawnable binary means the bundle itself
 /// is missing or corrupt, since resolution never depends on PATH.
 pub fn bundled_node_health_check() -> Result<String, String> {
-    NODE_HEALTH.get_or_init(|| {
-        let path = resolve_node_bin()?;
-        bundled_node_health_check_from(&path)
-    }).clone()
+    cached_health(&NODE_HEALTH, || bundled_node_health_check_from(&resolve_node_bin()?, HEALTH_CHECK_TIMEOUT))
 }
 
-/// Spawns the given path with `--version` and reports the outcome. Split out from
-/// `bundled_node_health_check` so tests can exercise it without the process-wide
-/// `OnceLock` cache above.
-fn bundled_node_health_check_from(path: &std::path::Path) -> Result<String, String> {
-    let output = std::process::Command::new(path)
+fn cached_health(cache: &OnceLock<String>, check: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
+    if let Some(version) = cache.get() {
+        return Ok(version.clone());
+    }
+    let version = check()?;
+    Ok(cache.get_or_init(|| version).clone())
+}
+
+/// Spawns the given path with `--version` and reports the outcome, killing it when it has not
+/// finished within `timeout`. Split out from `bundled_node_health_check` so tests can exercise it
+/// without the process-wide cache above.
+fn bundled_node_health_check_from(path: &std::path::Path, timeout: Duration) -> Result<String, String> {
+    use std::io::Read;
+
+    const REINSTALL: &str = "Reinstall or redeploy this application to restore it.";
+    let mut child = std::process::Command::new(path)
         .arg("--version")
-        .output()
-        .map_err(|e| format!(
-            "Bundled Node.js runtime is missing or corrupt: {}. Reinstall or redeploy this application to restore it.",
-            e
-        ))?;
-    if !output.status.success() {
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Bundled Node.js runtime is missing or corrupt: {e}. {REINSTALL}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "Bundled Node.js runtime did not report its version within {} s and was stopped. {REINSTALL}",
+                    timeout.as_secs()
+                ));
+            }
+            Err(e) => return Err(format!("Bundled Node.js runtime could not be checked: {e}.")),
+        }
+    };
+    if !status.success() {
         return Err(format!(
-            "Bundled Node.js runtime exited with a non-zero status while checking its version ({}). Reinstall or redeploy this application to restore it.",
-            output.status
+            "Bundled Node.js runtime exited with a non-zero status while checking its version ({status}). {REINSTALL}"
         ));
     }
-    String::from_utf8(output.stdout)
+    let mut stdout = Vec::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_end(&mut stdout);
+    }
+    String::from_utf8(stdout)
         .map(|s| s.trim().to_string())
-        .map_err(|e| format!("Bundled Node.js runtime returned non-UTF8 version output: {}.", e))
+        .map_err(|e| format!("Bundled Node.js runtime returned non-UTF8 version output: {e}."))
 }
 
 fn resolve_node_bin_from(
@@ -804,6 +872,7 @@ mod tests {
         }
         assert!(SANDBOX_PRELUDE.contains("registerHooks("));
         assert!(SANDBOX_PRELUDE.contains("process.getBuiltinModule = "));
+        assert!(SANDBOX_PRELUDE.contains("name.startsWith('_')"), "legacy underscore builtins are not blocked");
     }
 
     #[test]
@@ -872,9 +941,10 @@ mod tests {
     // distinguishing "resolves to a path" from "actually runs."
     #[test]
     fn bundled_node_health_check_reports_missing_or_corrupt_on_spawn_failure() {
-        let err = bundled_node_health_check_from(std::path::Path::new(
-            "/definitely/does/not/exist/node-bundled",
-        ));
+        let err = bundled_node_health_check_from(
+            std::path::Path::new("/definitely/does/not/exist/node-bundled"),
+            Duration::from_secs(5),
+        );
         assert!(err.is_err());
         assert!(err.unwrap_err().contains("missing or corrupt"));
     }
@@ -1045,16 +1115,19 @@ mod tests {
         metadata.insert("__code_sandbox".to_string(), Value::Bool(true));
         let code = r#"
             const blocked = [];
-            for (const id of ['node:fs', 'fs', 'node:child_process', 'node:module', 'node:net']) {
+            for (const id of ['node:fs', 'fs', 'node:child_process', 'node:module', 'node:net',
+                              '_http_server', '_http_client', 'node:_tls_wrap', '_stream_wrap']) {
               try { await import(id); } catch { blocked.push(id); }
             }
-            try { process.getBuiltinModule('node:fs'); } catch { blocked.push('getBuiltinModule'); }
+            for (const id of ['node:fs', '_http_server']) {
+              try { process.getBuiltinModule(id); } catch { blocked.push('getBuiltinModule ' + id); }
+            }
             output({ blocked: blocked.length, fetch: typeof fetch });
         "#;
         let out = run_code(&node, json!({ "code": code }), metadata).await;
         assert!(out.success, "{:?}", out.error);
         let data = out.output.unwrap();
-        assert_eq!(data["result"], json!({ "blocked": 6, "fetch": "undefined" }));
+        assert_eq!(data["result"], json!({ "blocked": 11, "fetch": "undefined" }));
         assert_eq!(data.get("_sandbox_partial").is_some(), !cfg!(target_os = "linux"));
     }
 
@@ -1077,5 +1150,78 @@ mod tests {
         assert_eq!(sandbox_address_space_limit(None), (512 + overhead) * mib);
         assert_eq!(sandbox_address_space_limit(Some(100)), (100 + overhead) * mib);
         assert_eq!(sandbox_address_space_limit(Some(u64::MAX)), (16_384 + overhead) * mib);
+    }
+
+    #[tokio::test]
+    async fn a_timer_left_running_does_not_delay_or_fail_the_result() {
+        let node = require_node!();
+        let out = run_code(&node, json!({ "code": "setInterval(() => {}, 1000); output(1);", "timeout_secs": 10 }), HashMap::new()).await;
+        assert!(out.success, "{:?}", out.error);
+        assert_eq!(out.output.unwrap()["result"], 1);
+
+        let failing = "setInterval(() => {}, 1000); throw new Error('boom');";
+        let err = run_code(&node, json!({ "code": failing, "timeout_secs": 10 }), HashMap::new()).await
+            .error.expect("expected NodeError");
+        assert_eq!((err.code.as_str(), err.message.as_str()), ("RUNTIME_ERROR", "boom"));
+    }
+
+    #[tokio::test]
+    async fn a_proto_key_in_the_input_stays_an_ordinary_property() {
+        let node = require_node!();
+        let mut metadata = HashMap::new();
+        metadata.insert("__direct_input".to_string(), json!({ "body": { "__proto__": { "role": "admin" }, "keep": 1 } }));
+        let code = "output({ role: input.body.role ?? null, own: Object.keys(input.body).sort() });";
+        let out = run_code(&node, json!({ "code": code }), metadata).await;
+        assert!(out.success, "{:?}", out.error);
+        assert_eq!(out.output.unwrap()["result"], json!({ "role": null, "own": ["__proto__", "keep"] }));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_node_binary_that_cannot_be_executed_is_a_spawn_failure_not_a_sandbox_failure() {
+        let out = run_code(Path::new("/etc/passwd"), json!({ "code": "output(1);" }), HashMap::new()).await;
+        let err = out.error.expect("expected NodeError");
+        assert_eq!(err.code, "SPAWN_FAILED");
+        assert!(!err.message.to_lowercase().contains("sandbox"), "{}", err.message);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_death_is_named_and_a_normal_exit_is_not() {
+        use std::os::unix::process::ExitStatusExt;
+        let killed = signal_note(&std::process::ExitStatus::from_raw(9)).expect("signal 9 is reported");
+        assert!(killed.contains("signal 9") && killed.contains("CPU time limit"), "{killed}");
+        assert_eq!(signal_note(&std::process::ExitStatus::from_raw(1 << 8)), None);
+    }
+
+    #[test]
+    fn only_a_successful_health_check_is_cached() {
+        let cache = OnceLock::new();
+        assert_eq!(cached_health(&cache, || Err("hung".to_string())), Err("hung".to_string()));
+        assert!(cache.get().is_none());
+        assert_eq!(cached_health(&cache, || Ok("v24.0.0".to_string())), Ok("v24.0.0".to_string()));
+        assert_eq!(cached_health(&cache, || Err("not called".to_string())), Ok("v24.0.0".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_version_check_that_never_returns_is_stopped_at_the_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("hung-node");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let mut result = Err(String::new());
+        for _ in 0..20 {
+            result = bundled_node_health_check_from(&script, Duration::from_millis(300));
+            if !matches!(&result, Err(e) if e.contains("Text file busy")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let err = result.expect_err("a hung binary is not healthy");
+        assert!(err.contains("did not report its version"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

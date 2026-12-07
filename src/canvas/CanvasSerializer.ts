@@ -1,7 +1,9 @@
 import { CanvasNode }  from "./Node";
 import { Connector }  from "./Connector";
 import type { CanvasNodeData } from "./Node";
+import type { PortDefinition } from "../ipc/workflow";
 import { NODE_IDS } from "../node-ids";
+import { validateNodeName } from "../node-names";
 import { getNodeDescriptor } from "./node-registry";
 import { normalizeTags } from "../workflow-tags";
 import { MAX_NOTE_TEXT, MAX_FRAME_TITLE } from "./note-format";
@@ -55,8 +57,21 @@ export interface AnnotationDocument {
 const ANNOTATION_COLORS = new Set(["default", "yellow", "blue", "green", "red"]);
 export const MAX_ANNOTATIONS = 500;
 
+/** Largest coordinate a loaded node or note may have; beyond it camera and bounds arithmetic overflows. */
+const MAX_COORD = 1_000_000;
+
 function finiteOr(v: unknown, fallback: number): number {
-  return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+  return typeof v === "number" && Number.isFinite(v) ? Math.max(-MAX_COORD, Math.min(MAX_COORD, v)) : fallback;
+}
+
+const MAX_UINT32 = 4_294_967_295;
+
+function isWholeNumber(v: unknown, max: number): v is number {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= max;
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 function positiveSize(v: unknown): number | null {
@@ -212,6 +227,131 @@ export function serialize(
   return JSON.stringify(doc, null, 2);
 }
 
+const NODE_KINDS: ReadonlySet<unknown> = new Set(["action", "ai", "logic", "utility"]);
+const PORT_POSITIONS: ReadonlySet<unknown> = new Set(["left", "right", "top", "bottom"]);
+const DYNAMIC_SLOT_KEYS = ["subfolders", "sources"] as const;
+
+type NodePorts = { inputs: PortDefinition[]; outputs: PortDefinition[] };
+
+function cleanPorts(list: unknown[], side: "left" | "right", dropped: () => void): PortDefinition[] {
+  const out: PortDefinition[] = [];
+  for (const p of list) {
+    if (!isPlainObject(p) || typeof p.id !== "string" || !p.id) { dropped(); continue; }
+    out.push({
+      ...p,
+      id: p.id,
+      label: typeof p.label === "string" ? p.label : p.id,
+      position: PORT_POSITIONS.has(p.position) ? p.position as PortDefinition["position"] : side,
+    });
+  }
+  return out;
+}
+
+/** Dynamic-port nodes read `subfolders`/`sources` as arrays of objects; anything else would throw while ports are derived. */
+function cleanSlotConfig(config: Record<string, unknown>, changed: () => void): Record<string, unknown> {
+  let out = config;
+  for (const key of DYNAMIC_SLOT_KEYS) {
+    const v = config[key];
+    if (v === undefined) continue;
+    if (out === config) out = { ...config };
+    if (!Array.isArray(v)) { delete out[key]; changed(); continue; }
+    const kept = v.filter(isPlainObject);
+    if (kept.length !== v.length) { out[key] = kept; changed(); }
+  }
+  return out;
+}
+
+/**
+ * Builds a node's data from untrusted JSON. Every field is checked for the
+ * type the canvas relies on; an invalid value is replaced by the default a
+ * new node would get, and `repaired` reports that at least one was.
+ */
+function nodeDataFromDocument(raw: Record<string, unknown>, id: string): { data: CanvasNodeData; repaired: boolean } {
+  let repaired = false;
+  const flag = () => { repaired = true; };
+  const absent = (v: unknown) => v === undefined || v === null;
+  const typeKey = String(raw.node_type_id ?? "");
+  const descriptor = getNodeDescriptor(typeKey);
+  const dynamicPorts = descriptor?.dynamic_ports ?? (typeof raw.dynamic_ports === "boolean" ? raw.dynamic_ports : false);
+
+  const objectField = (v: unknown): Record<string, unknown> => {
+    if (absent(v)) return {};
+    if (isPlainObject(v)) return v;
+    flag();
+    return {};
+  };
+
+  const nodeType = absent(raw.node_type) ? "action" : NODE_KINDS.has(raw.node_type) ? raw.node_type as CanvasNodeData["node_type"] : (flag(), "action" as const);
+
+  let config = objectField(raw.config);
+  if (dynamicPorts) config = cleanSlotConfig(config, flag);
+
+  const credentials: Record<string, string> = {};
+  if (!absent(raw.credentials)) {
+    if (isPlainObject(raw.credentials)) {
+      for (const [k, v] of Object.entries(raw.credentials)) {
+        if (typeof v === "string") credentials[k] = v; else flag();
+      }
+    } else flag();
+  }
+
+  let position = { x: 100, y: 100 };
+  if (!absent(raw.position)) {
+    if (isPlainObject(raw.position)) {
+      position = { x: finiteOr(raw.position.x, 100), y: finiteOr(raw.position.y, 100) };
+      if (position.x !== raw.position.x || position.y !== raw.position.y) flag();
+    } else flag();
+  }
+
+  const registryPorts = (): NodePorts => descriptor
+    ? { inputs: descriptor.ports.inputs.map(p => ({ ...p })), outputs: descriptor.ports.outputs.map(p => ({ ...p })) }
+    : { inputs: [], outputs: [] };
+  let ports: NodePorts;
+  if (absent(raw.ports)) {
+    ports = registryPorts();
+  } else if (isPlainObject(raw.ports) && Array.isArray(raw.ports.inputs) && Array.isArray(raw.ports.outputs)) {
+    ports = { inputs: cleanPorts(raw.ports.inputs, "left", flag), outputs: cleanPorts(raw.ports.outputs, "right", flag) };
+  } else {
+    flag();
+    ports = registryPorts();
+  }
+
+  const retry = { max_attempts: 1, backoff_ms: 500 };
+  if (!absent(raw.retry)) {
+    if (isPlainObject(raw.retry)) {
+      const { max_attempts, backoff_ms } = raw.retry;
+      if (isWholeNumber(max_attempts, MAX_UINT32)) retry.max_attempts = max_attempts; else flag();
+      if (isWholeNumber(backoff_ms, Number.MAX_SAFE_INTEGER)) retry.backoff_ms = backoff_ms; else flag();
+    } else flag();
+  }
+
+  if (!absent(raw.fallback_node) && typeof raw.fallback_node !== "string") flag();
+  if (!absent(raw.disabled) && typeof raw.disabled !== "boolean") flag();
+
+  return {
+    repaired,
+    data: {
+      id,
+      node_type_id:  String(raw.node_type_id ?? NODE_IDS.MANUAL_TRIGGER),
+      node_type:     nodeType,
+      name:          String(raw.name ?? "Node"),
+      config,
+      credentials,
+      position,
+      ports,
+      input_schema:  objectField(raw.input_schema),
+      output_schema: objectField(raw.output_schema),
+      retry,
+      fallback_node: typeof raw.fallback_node === "string" ? raw.fallback_node : null,
+      // Old saved workflows predate this field — absent means enabled.
+      disabled:      raw.disabled === true,
+      // Prefer the live registry value (authoritative) over saved JSON, since
+      // saved files may predate the dynamic_ports field.
+      dynamic_ports: dynamicPorts,
+    },
+  };
+}
+
 // Matches every id already produced in this codebase (node_..., e_..., wf_...,
 // hand-authored ones like "n1"/"wf-1" in docs and fixtures) while excluding
 // HTML/JS metacharacters and unbounded length — defense in depth on top of
@@ -244,12 +384,14 @@ export function deserialize(json: string): {
   tags: string[];
   collectionId: string | null;
   maxDurationSecs: number | undefined;
-  /** Human-readable notes on data this import had to correct (invalid/duplicate ids, dropped dangling edges). Empty when nothing needed fixing. */
+  /** Human-readable notes on data this import had to correct (invalid/duplicate ids, dropped dangling edges, unreadable nodes). Empty when nothing needed fixing. */
   importWarnings: string[];
 } {
-  const doc = JSON.parse(json) as {
+  const parsed: unknown = JSON.parse(json);
+  if (!isPlainObject(parsed)) throw new Error("This is not a workflow file: expected a JSON object.");
+  const doc = parsed as {
     id?: string; name?: string;
-    nodes?: unknown[]; edges?: unknown[]; annotations?: unknown[];
+    nodes?: unknown; edges?: unknown; annotations?: unknown[];
     parallel_execution?: boolean;
     max_concurrent_nodes?: number;
     unlimited_duration?: boolean;
@@ -264,15 +406,28 @@ export function deserialize(json: string): {
   const connectors = new Map<string, Connector>();
   const usedNodeIds = new Set<string>();
   const usedEdgeIds = new Set<string>();
+  // A replaced node id is remembered by its original text so edges and
+  // fallback references written against that text still find the node.
+  const replacedNodeIds = new Map<string, string>();
   let fixedNodeIds = 0;
   let fixedEdgeIds = 0;
   let droppedEdges = 0;
+  let skippedNodes = 0;
+  let repairedNodes = 0;
+  let unreadableLists = 0;
   let skippedAnnotations = 0;
+  let droppedOverLimit = 0;
   let keptAnnotations = 0;
   const annotationIds = new Set<string>();
 
+  const listOf = (v: unknown): unknown[] => {
+    if (Array.isArray(v)) return v;
+    if (v !== undefined && v !== null) unreadableLists++;
+    return [];
+  };
+
   const addAnnotation = (rawAnnotation: Record<string, unknown>): void => {
-    if (keptAnnotations >= MAX_ANNOTATIONS) { skippedAnnotations++; return; }
+    if (keptAnnotations >= MAX_ANNOTATIONS) { droppedOverLimit++; return; }
     try {
       const made = annotationFromDocument(rawAnnotation, usedNodeIds);
       if (!made) { skippedAnnotations++; return; }
@@ -283,7 +438,8 @@ export function deserialize(json: string): {
     } catch { skippedAnnotations++; }
   };
 
-  for (const raw of (doc.nodes ?? []) as Array<Record<string, unknown>>) {
+  for (const raw of listOf(doc.nodes)) {
+    if (!isPlainObject(raw)) { skippedNodes++; continue; }
     if (raw.node_type_id === NODE_IDS.NOTE) {
       const cfg = (raw.config as Record<string, unknown> | undefined) ?? {};
       const pos = (raw.position as { x?: unknown; y?: unknown } | undefined) ?? {};
@@ -292,67 +448,78 @@ export function deserialize(json: string): {
     }
     try {
       const nodeId = resolveImportedId(raw.id, "node", usedNodeIds);
-      if (nodeId.replaced) fixedNodeIds++;
-      const data: CanvasNodeData = {
-        id:            nodeId.id,
-        node_type_id:  String(raw.node_type_id ?? NODE_IDS.MANUAL_TRIGGER),
-        node_type:     (raw.node_type as "action"|"ai"|"logic"|"utility") ?? "action",
-        name:          String(raw.name         ?? "Node"),
-        config:        (raw.config             as Record<string, unknown>) ?? {},
-        credentials:   (raw.credentials        as Record<string, string>)  ?? {},
-        position:      (raw.position           as { x: number; y: number }) ?? { x: 100, y: 100 },
-        ports:         (raw.ports as { inputs: Array<{id:string;label:string;position:"left"|"right"|"top"|"bottom"}>; outputs: Array<{id:string;label:string;position:"left"|"right"|"top"|"bottom"}>}) ?? getNodeDescriptor(String(raw.node_type_id ?? ""))?.ports ?? { inputs: [], outputs: [] },
-        input_schema:  (raw.input_schema  as Record<string, unknown>) ?? {},
-        output_schema: (raw.output_schema as Record<string, unknown>) ?? {},
-        retry:         (raw.retry as { max_attempts: number; backoff_ms: number }) ?? { max_attempts: 1, backoff_ms: 500 },
-        fallback_node: (raw.fallback_node as string | null) ?? null,
-        // Old saved workflows predate this field — absent means enabled.
-        disabled:      (raw.disabled as boolean | undefined) ?? false,
-        // Prefer the live registry value (authoritative) over saved JSON, since
-        // saved files may predate the dynamic_ports field.
-        dynamic_ports: getNodeDescriptor(String(raw.node_type_id ?? ""))?.dynamic_ports ?? (raw.dynamic_ports as boolean | undefined) ?? false,
-      };
+      if (nodeId.replaced) {
+        fixedNodeIds++;
+        const original = String(raw.id);
+        if (!IMPORTED_ID_RE.test(original) && !replacedNodeIds.has(original)) replacedNodeIds.set(original, nodeId.id);
+      }
+      const { data, repaired } = nodeDataFromDocument(raw, nodeId.id);
       const n = new CanvasNode(data);
       nodes.set(n.data.id, n);
-    } catch { /* skip malformed node */ }
+      if (repaired) repairedNodes++;
+    } catch { skippedNodes++; }
   }
 
   if (Array.isArray(doc.annotations)) {
     for (const raw of doc.annotations as unknown[]) {
-      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) { skippedAnnotations++; continue; }
-      addAnnotation(raw as Record<string, unknown>);
+      if (!isPlainObject(raw)) { skippedAnnotations++; continue; }
+      addAnnotation(raw);
     }
   }
 
-  for (const raw of (doc.edges ?? []) as Array<Record<string, unknown>>) {
+  const resolveNodeId = (ref: string): string => replacedNodeIds.get(ref) ?? ref;
+  for (const n of nodes.values()) {
+    const fallback = n.data.fallback_node;
+    if (fallback !== null) n.data.fallback_node = resolveNodeId(fallback);
+  }
+
+  const asText = (v: unknown): string | null => (typeof v === "string" ? v : null);
+  for (const raw of listOf(doc.edges)) {
+    if (!isPlainObject(raw)) { droppedEdges++; continue; }
     try {
       const edgeId = resolveImportedId(raw.id, "e", usedEdgeIds);
       if (edgeId.replaced) fixedEdgeIds++;
       const c = new Connector({
         id:         edgeId.id,
-        from_node:  String(raw.from_node ?? ""),
+        from_node:  resolveNodeId(String(raw.from_node ?? "")),
         from_port:  String(raw.from_port ?? "output"),
-        to_node:    String(raw.to_node   ?? ""),
+        to_node:    resolveNodeId(String(raw.to_node   ?? "")),
         to_port:    String(raw.to_port   ?? "input"),
-        condition:  (raw.condition  as string | null) ?? null,
-        on_success: (raw.on_success as string | null) ?? null,
-        on_failure: (raw.on_failure as string | null) ?? null,
+        condition:  asText(raw.condition),
+        on_success: asText(raw.on_success),
+        on_failure: asText(raw.on_failure),
       });
       const ends = [c.data.from_node, c.data.to_node];
-      if (ends.every(id => nodes.has(id) && !annotationIds.has(id))) {
+      if (ends.every(end => nodes.has(end) && !annotationIds.has(end))) {
         connectors.set(c.data.id, c);
       } else {
         droppedEdges++;
       }
-    } catch { /* skip malformed edge */ }
+    } catch { droppedEdges++; }
   }
 
-  const importWarnings: string[] = [];
-  if (fixedNodeIds) importWarnings.push(`${fixedNodeIds} node id${fixedNodeIds === 1 ? "" : "s"} had an invalid or duplicate format and ${fixedNodeIds === 1 ? "was" : "were"} replaced.`);
-  if (fixedEdgeIds) importWarnings.push(`${fixedEdgeIds} edge id${fixedEdgeIds === 1 ? "" : "s"} had an invalid or duplicate format and ${fixedEdgeIds === 1 ? "was" : "were"} replaced.`);
-  if (droppedEdges) importWarnings.push(`${droppedEdges} edge${droppedEdges === 1 ? "" : "s"} referencing a missing node ${droppedEdges === 1 ? "was" : "were"} dropped.`);
+  const seenNames = new Set<string>();
+  let duplicateNames = 0;
+  let unusableNames = 0;
+  for (const n of nodes.values()) {
+    if (annotationIds.has(n.data.id)) continue;
+    if (seenNames.has(n.data.name)) duplicateNames++;
+    seenNames.add(n.data.name);
+    if (validateNodeName(n.data.name) !== null) unusableNames++;
+  }
 
-  if (skippedAnnotations) importWarnings.push(`${skippedAnnotations} note${skippedAnnotations === 1 ? "" : "s"} or frame${skippedAnnotations === 1 ? "" : "s"} could not be read and ${skippedAnnotations === 1 ? "was" : "were"} skipped.`);
+  const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? "" : "s"}`;
+  const importWarnings: string[] = [];
+  if (fixedNodeIds) importWarnings.push(`${plural(fixedNodeIds, "node id")} had an invalid or duplicate format and ${fixedNodeIds === 1 ? "was" : "were"} replaced.`);
+  if (fixedEdgeIds) importWarnings.push(`${plural(fixedEdgeIds, "edge id")} had an invalid or duplicate format and ${fixedEdgeIds === 1 ? "was" : "were"} replaced.`);
+  if (droppedEdges) importWarnings.push(`${plural(droppedEdges, "edge")} referencing a missing node ${droppedEdges === 1 ? "was" : "were"} dropped.`);
+  if (skippedNodes) importWarnings.push(`${plural(skippedNodes, "node")} could not be read and ${skippedNodes === 1 ? "was" : "were"} skipped.`);
+  if (repairedNodes) importWarnings.push(`${plural(repairedNodes, "node")} had invalid settings that were reset to defaults.`);
+  if (unreadableLists) importWarnings.push(`${plural(unreadableLists, "section")} of the file (nodes or edges) ${unreadableLists === 1 ? "was" : "were"} not a list and ${unreadableLists === 1 ? "was" : "were"} ignored.`);
+  if (duplicateNames) importWarnings.push(`${plural(duplicateNames, "node")} share${duplicateNames === 1 ? "s" : ""} a name with another node, so {{ }} references to that name may point at the wrong one.`);
+  if (unusableNames) importWarnings.push(`${plural(unusableNames, "node name")} can't be used in {{ }} references. Rename ${unusableNames === 1 ? "it" : "them"} to fix.`);
+  if (skippedAnnotations) importWarnings.push(`${plural(skippedAnnotations, "note")} or frame${skippedAnnotations === 1 ? "" : "s"} could not be read and ${skippedAnnotations === 1 ? "was" : "were"} skipped.`);
+  if (droppedOverLimit) importWarnings.push(`${plural(droppedOverLimit, "note")} or frame${droppedOverLimit === 1 ? "" : "s"} beyond the limit of ${MAX_ANNOTATIONS} ${droppedOverLimit === 1 ? "was" : "were"} not loaded and will be lost if you save.`);
 
   return {
     id,

@@ -20,6 +20,10 @@ export const WIRE_DELETE_T = 0.5;
 /** Used instead of WIRE_DELETE_T on a wire with a success/failure pill, which sits at the midpoint. */
 export const WIRE_DELETE_T_BRANCHED = 0.35;
 
+const GLOW_ALPHA = 0.8;
+/** Upper bound on hit-test segments; at this count a segment of the longest realistic wire is about 15 px. */
+const HIT_MAX_SEGMENTS = 256;
+
 export class Connector {
   data:        ConnectorData;
   private _selected    = false;
@@ -166,13 +170,20 @@ export class Connector {
       const by = bez(y1, y1,    y2,    y2, p);
 
       // Glow
-      const g = ctx.createRadialGradient(bx, by, 0, bx, by, 10);
-      g.addColorStop(0, colors.actionRun + "cc");
-      g.addColorStop(1, "transparent");
-      ctx.beginPath();
-      ctx.arc(bx, by, 10, 0, Math.PI * 2);
-      ctx.fillStyle = g;
-      ctx.fill();
+      try {
+        const g = ctx.createRadialGradient(bx, by, 0, bx, by, 10);
+        g.addColorStop(0, colors.actionRun);
+        g.addColorStop(1, "transparent");
+        ctx.save();
+        ctx.globalAlpha = GLOW_ALPHA;
+        ctx.beginPath();
+        ctx.arc(bx, by, 10, 0, Math.PI * 2);
+        ctx.fillStyle = g;
+        ctx.fill();
+        ctx.restore();
+      } catch {
+        // addColorStop throws on a colour string the browser cannot parse; the glow is decorative, so draw the dot alone.
+      }
 
       // Dot
       ctx.beginPath();
@@ -217,6 +228,7 @@ export class Connector {
   }
 
   containsPoint(wx: number, wy: number, nodes: Map<string, CanvasNode>, tol = 8): boolean {
+    if (!Number.isFinite(wx) || !Number.isFinite(wy) || !(tol > 0)) return false;
     const fn = nodes.get(this.data.from_node);
     const tn = nodes.get(this.data.to_node);
     if (!fn || !tn) return false;
@@ -226,9 +238,17 @@ export class Connector {
     const cp = Math.max(Math.abs(tp.x - fp.x) * 0.55, 80);
     if (wx < Math.min(fp.x, tp.x - cp) - tol || wx > Math.max(tp.x, fp.x + cp) + tol
       || wy < Math.min(fp.y, tp.y) - tol || wy > Math.max(fp.y, tp.y) + tol) return false;
-    for (let t = 0; t <= 1; t += 0.04) {
-      if (Math.hypot(wx - bez(fp.x,fp.x+cp,tp.x-cp,tp.x,t),
-                     wy - bez(fp.y,fp.y,   tp.y,   tp.y,t)) < tol) return true;
+    // The control-polygon length bounds the arc length, so segments of at most `tol` keep the polyline within a fraction of `tol` of the curve at any wire length or zoom.
+    const polyLen = cp + Math.abs(tp.x - fp.x - 2 * cp) + cp + Math.abs(tp.y - fp.y);
+    const steps = Math.min(HIT_MAX_SEGMENTS, Math.max(16, Math.ceil(polyLen / tol)));
+    const tolSq = tol * tol;
+    let px = fp.x, py = fp.y;
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      const qx = bez(fp.x, fp.x + cp, tp.x - cp, tp.x, t);
+      const qy = bez(fp.y, fp.y,      tp.y,      tp.y, t);
+      if (distToSegmentSq(wx, wy, px, py, qx, qy) < tolSq) return true;
+      px = qx; py = qy;
     }
     return false;
   }
@@ -312,6 +332,14 @@ export class PendingConnector {
 
 let _ec = 0;
 export function newConnectorId(): string { return `e_${Date.now()}_${_ec++}`; }
+
+function distToSegmentSq(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const dx = bx - ax, dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  const t = lenSq === 0 ? 0 : Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  const ex = px - (ax + t * dx), ey = py - (ay + t * dy);
+  return ex * ex + ey * ey;
+}
 
 function bez(p0:number,p1:number,p2:number,p3:number,t:number):number {
   const m=1-t; return m*m*m*p0+3*m*m*t*p1+3*m*t*t*p2+t*t*t*p3;

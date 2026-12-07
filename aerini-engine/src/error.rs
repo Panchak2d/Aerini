@@ -32,6 +32,9 @@ pub enum EngineError {
     #[error("Node '{0}' referenced in edge does not exist")]
     UnknownNodeReference(String),
 
+    #[error("Node ID '{0}' is used by more than one node")]
+    DuplicateNodeId(String),
+
     #[error("Input port '{port_id}' on node '{node_id}' accepts one connection but has {count}; remove the extra wires or route them through a Merge node")]
     PortArityViolation { node_id: String, port_id: String, count: usize },
 

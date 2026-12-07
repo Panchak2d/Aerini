@@ -7,6 +7,9 @@ use crate::model::{NodeInput, NodeOutput, NodeType};
 use crate::node::{Node, NodePorts};
 use super::util::cfg_f64_opt;
 
+/// Longest a single Delay can wait.
+const MAX_DELAY_MS: f64 = 3_600_000.0;
+
 pub struct DelayNode;
 
 #[async_trait]
@@ -50,18 +53,34 @@ impl Node for DelayNode {
             )),
         };
 
-        let ms: u64 = match unit {
+        let requested_ms = match unit {
             "ms" => duration,
             "m"  => duration * 60_000.0,
             "h"  => duration * 3_600_000.0,
             _    => duration * 1_000.0,
-        }.min(3_600_000.0) as u64; // hard cap: 1 hour
+        };
+        let ms = requested_ms.min(MAX_DELAY_MS) as u64;
 
-        sleep(Duration::from_millis(ms)).await;
+        let wait = sleep(Duration::from_millis(ms));
+        match &input.cancel_token {
+            Some(token) => tokio::select! {
+                _ = token.cancelled() => return NodeOutput::failure(NodeError::unrecoverable(
+                    crate::executor::CANCEL_ERROR_CODE,
+                    "Run cancelled by user",
+                )),
+                _ = wait => {}
+            },
+            None => wait.await,
+        }
 
+        let log = if requested_ms > MAX_DELAY_MS {
+            format!("Delayed 1 h, the longest one Delay can wait (asked for {duration} {unit})")
+        } else {
+            format!("Delayed {duration} {unit}")
+        };
         NodeOutput::success_with_logs(
             json!({ "waited_ms": ms, "duration": duration, "unit": unit }),
-            vec![format!("Delayed {} {}", duration, unit)],
+            vec![log],
         )
     }
 }
@@ -122,6 +141,53 @@ mod tests {
 
         assert!(!out.success);
         assert_eq!(out.error.expect("expected error").code, "INVALID_CONFIG");
+    }
+
+    async fn delay_hours(duration: u64) -> NodeOutput {
+        DelayNode.execute(NodeInput {
+            resolved_credentials: std::collections::HashMap::new(),
+            cancel_token: None,
+            node_id:      "n1".into(),
+            workflow_id:  "w1".into(),
+            execution_id: "e1".into(),
+            input:        json!({ "duration": duration, "unit": "h" }),
+            context:      ExecutionContext::default(),
+        }).await
+    }
+
+    #[tokio::test]
+    async fn a_delay_over_an_hour_waits_one_hour_and_the_log_says_so() {
+        tokio::time::pause();
+
+        let capped = delay_hours(2).await;
+        assert!(capped.logs.iter().any(|l| l.contains("asked for 2 h")), "{:?}", capped.logs);
+        assert_eq!(capped.output.expect("expected output data")["waited_ms"], json!(3_600_000));
+
+        let exact = delay_hours(1).await;
+        assert!(exact.logs.iter().all(|l| !l.contains("asked for")), "{:?}", exact.logs);
+        assert_eq!(exact.output.expect("expected output data")["waited_ms"], json!(3_600_000));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_run_stops_the_delay_and_a_live_token_does_not() {
+        tokio::time::pause();
+        let delay_with = |token: tokio_util::sync::CancellationToken, secs: u64| NodeInput {
+            resolved_credentials: std::collections::HashMap::new(),
+            cancel_token: Some(token),
+            node_id:      "n1".into(),
+            workflow_id:  "w1".into(),
+            execution_id: "e1".into(),
+            input:        json!({ "duration": secs, "unit": "s" }),
+            context:      ExecutionContext::default(),
+        };
+
+        let live = DelayNode.execute(delay_with(tokio_util::sync::CancellationToken::new(), 2)).await;
+        assert_eq!(live.output.expect("expected output data")["waited_ms"], json!(2000));
+
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        let cancelled = DelayNode.execute(delay_with(token, 3600)).await;
+        assert_eq!(cancelled.error.expect("expected NodeError").code, crate::executor::CANCEL_ERROR_CODE);
     }
 
     #[tokio::test]

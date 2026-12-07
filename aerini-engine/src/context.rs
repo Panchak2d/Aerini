@@ -76,14 +76,18 @@ pub struct ExecutionLogEntry {
 }
 
 /// Shortest secret the redactor masks. Shorter values would also mask ordinary words.
-const MIN_REDACTED_SECRET_LEN: usize = 8;
+const MIN_REDACTED_SECRET_LEN: usize = 4;
+/// Shortest encoded form (percent-encoded or base64) the redactor masks. A base64 run of
+/// a short secret is only a few characters and would match unrelated text.
+const MIN_REDACTED_FORM_LEN: usize = 8;
 const REDACTION_MASK: &str = "[redacted]";
 
-/// Secret values known to one run, masked out of everything the run reports.
-/// Each secret is masked as typed and in the encoded forms a node is likely to
-/// write it in: percent-encoded (URL password or query value) and base64 (any
-/// alignment, standard or URL-safe alphabet). The characters at the two ends
-/// of a base64 run that also encode neighbouring bytes are not masked.
+/// Secret values known to one run, masked out of everything the run reports,
+/// including object keys. Numbers are never masked. Each secret is masked as
+/// typed and in the encoded forms a node is likely to write it in:
+/// percent-encoded (URL password or query value) and base64 (any alignment,
+/// standard or URL-safe alphabet). The characters at the two ends of a base64
+/// run that also encode neighbouring bytes are not masked.
 #[derive(Default)]
 pub struct SecretRedactor {
     secrets: Vec<Zeroizing<String>>,
@@ -132,14 +136,14 @@ impl SecretRedactor {
         if secret.len() < MIN_REDACTED_SECRET_LEN {
             return;
         }
-        self.add(secret.to_string());
+        self.add(secret.to_string(), MIN_REDACTED_SECRET_LEN);
         for form in percent_encoded_forms(secret).into_iter().chain(base64_forms(secret)) {
-            self.add(form);
+            self.add(form, MIN_REDACTED_FORM_LEN);
         }
     }
 
-    fn add(&mut self, text: String) {
-        if text.len() < MIN_REDACTED_SECRET_LEN || self.secrets.iter().any(|s| s.as_str() == text) {
+    fn add(&mut self, text: String, min_len: usize) {
+        if text.len() < min_len || self.secrets.iter().any(|s| s.as_str() == text) {
             return;
         }
         self.secrets.push(Zeroizing::new(text));
@@ -161,6 +165,25 @@ impl SecretRedactor {
         out
     }
 
+    /// Masks secrets inside the keys of `map`. Keys that collide after masking
+    /// get a numeric suffix so no value is lost.
+    fn redact_keys(&self, map: &mut serde_json::Map<String, Value>) {
+        if !map.keys().any(|k| matches!(self.redact_str(k), Cow::Owned(_))) {
+            return;
+        }
+        let old = std::mem::take(map);
+        for (key, value) in old {
+            let base = self.redact_str(&key).into_owned();
+            let mut name = base.clone();
+            let mut n = 2usize;
+            while map.contains_key(&name) {
+                name = format!("{base}#{n}");
+                n += 1;
+            }
+            map.insert(name, value);
+        }
+    }
+
     pub fn redact_value(&self, value: &mut Value) {
         let mut stack: Vec<&mut Value> = vec![value];
         while let Some(current) = stack.pop() {
@@ -175,7 +198,10 @@ impl SecretRedactor {
                     }
                 }
                 Value::Array(items) => stack.extend(items.iter_mut()),
-                Value::Object(map) => stack.extend(map.values_mut()),
+                Value::Object(map) => {
+                    self.redact_keys(map);
+                    stack.extend(map.values_mut());
+                }
                 _ => {}
             }
         }
@@ -385,12 +411,16 @@ impl ExecutionState {
     }
 }
 
+/// Variable names starting with this prefix belong to the engine. A node cannot write them.
+const RESERVED_VARIABLE_PREFIX: &str = "__aerini_";
+
 /// The `(key, value)` a node asks the executor to store as a run variable, read
 /// from the `_variable_key` and `_variable_value` fields of its output. `None`
-/// when the key is missing or blank after trimming, or there is no value.
+/// when the key is missing or blank after trimming, starts with the engine's
+/// reserved prefix, or there is no value.
 pub(crate) fn variable_write(output: &Value) -> Option<(String, Value)> {
     let key = output["_variable_key"].as_str()?.trim();
-    if key.is_empty() {
+    if key.is_empty() || key.starts_with(RESERVED_VARIABLE_PREFIX) {
         return None;
     }
     Some((key.to_string(), output.get("_variable_value")?.clone()))
@@ -422,6 +452,17 @@ mod variable_write_tests {
         assert_eq!(variable_write(&json!({ "key": "k", "value": 1 })), None);
         assert_eq!(variable_write(&Value::Null), None);
     }
+
+    #[test]
+    fn variable_write_refuses_engine_reserved_names() {
+        for key in ["__aerini_preset_node_outputs", "__aerini_replay_node_output", " __aerini_x"] {
+            assert_eq!(variable_write(&json!({ "_variable_key": key, "_variable_value": 1 })), None, "{key}");
+        }
+        assert_eq!(
+            variable_write(&json!({ "_variable_key": "__aerini", "_variable_value": 1 })),
+            Some(("__aerini".to_string(), json!(1)))
+        );
+    }
 }
 
 #[cfg(test)]
@@ -430,14 +471,37 @@ mod redactor_tests {
     use serde_json::json;
 
     #[test]
-    fn masks_long_secrets_in_nested_values_and_leaves_short_ones() {
+    fn masks_secrets_in_nested_values_and_leaves_values_under_the_minimum() {
         let mut r = SecretRedactor::default();
-        r.register("short");
+        r.register("xyz");
         r.register("abcdefgh");
         r.register("abcdefgh-longer");
-        let mut v = json!({ "a": ["x abcdefgh y"], "b": { "c": "short abcdefgh-longer" }, "n": 7 });
+        let mut v = json!({ "a": ["x abcdefgh y"], "b": { "c": "xyz abcdefgh-longer" }, "n": 7 });
         r.redact_value(&mut v);
-        assert_eq!(v, json!({ "a": ["x [redacted] y"], "b": { "c": "short [redacted]" }, "n": 7 }));
+        assert_eq!(v, json!({ "a": ["x [redacted] y"], "b": { "c": "xyz [redacted]" }, "n": 7 }));
+    }
+
+    #[test]
+    fn short_secrets_and_object_keys_are_masked() {
+        let mut r = SecretRedactor::default();
+        r.register("pw12");
+        r.register("key-secret-1");
+        r.register("key-secret-2");
+        let mut v = json!({ "key-secret-1": "a", "key-secret-2": "b", "x": "my pw12!", "nested": { "key-secret-1": [1] } });
+        r.redact_value(&mut v);
+        assert_eq!(v["x"], json!("my [redacted]!"));
+        assert_eq!(v["[redacted]"], json!("a"));
+        assert_eq!(v["[redacted]#2"], json!("b"));
+        assert_eq!(v["nested"], json!({ "[redacted]": [1] }));
+        assert!(!v.to_string().contains("key-secret"));
+    }
+
+    #[test]
+    fn encoded_forms_of_a_short_secret_are_not_masked() {
+        let mut r = SecretRedactor::default();
+        r.register("pw12");
+        let text = STANDARD.encode("pw12");
+        assert_eq!(r.redact_str(&text), text.as_str());
     }
 
     #[test]
