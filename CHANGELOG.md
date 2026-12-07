@@ -6,6 +6,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) — versioning:
 
 ## [Unreleased]
 
+### Security
+- Dependencies: the official Docker image now runs on `distroless/cc-debian13` instead of `cc-debian12`. Regular Debian 12 security support has ended, so the glibc, libstdc++ and OpenSSL in the image would have stopped receiving fixes. The image is still pinned by digest, still runs as the non-root user and still bundles the same Node.js binary.
+- Dependencies: `lettre` 0.11.23 → 0.11.24 (RUSTSEC-2026-0560 to RUSTSEC-2026-0565 — a man-in-the-middle could append forged replies to the cleartext reply to STARTTLS, a message body with a bare LF or CR was not dot-stuffed and could end early and inject SMTP commands, an address with a quoted local part was sent to a different address in the envelope, a display name containing CR or LF, or an EHLO reply line of only white space, panicked, and a server reply that never ends was buffered until memory ran out). Send Email uses `lettre`, and the minimum version is now 0.11.24
+
 ---
 
 ## [0.4.5] - 2026-11-08

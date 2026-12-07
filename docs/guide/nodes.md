@@ -111,7 +111,7 @@ Run a JavaScript snippet with a full Node.js runtime and return its result.
 
 **Gotcha:** counted among the "dangerous" nodes (see Shell Command above); triggers the same confirmation dialog and canvas badge. `process.env` never includes variables whose names start with `AERINI_` unless `aerini-server api` lists them in `--allow-env-vars`.
 
-Printing is safe before or after `output()`. Let the script finish on its own: if it calls `process.exit()`, `output()` is not delivered and the node fails with `NO_RESULT`. A failed run's error message shows only the last few KB of stderr, with URL passwords and `--password`-style secrets masked. Code that prints more than 256 MB to one stream is stopped with `OUTPUT_FLOOD`. Printed text and the result share a 10 MB limit: when the printed text is longer, only its last 10 MB is kept and `truncated` is `true`; a result too large to fit fails with `RESULT_TOO_LARGE`.
+Printing is safe before or after `output()`. Let the script finish on its own: if it calls `process.exit()`, `output()` is not delivered and the node fails with `NO_RESULT`. Once the script's main code finishes, the node returns its result and stops Node.js, so a timer or listener the script left running does not hold the node up or turn it into a timeout. If the operating system stops Node.js (the CPU time limit or the out-of-memory killer), the error names the signal. A failed run's error message shows only the last few KB of stderr, with URL passwords and `--password`-style secrets masked. Code that prints more than 256 MB to one stream is stopped with `OUTPUT_FLOOD`. Printed text and the result share a 10 MB limit: when the printed text is longer, only its last 10 MB is kept and `truncated` is `true`; a result too large to fit fails with `RESULT_TOO_LARGE`.
 
 ### Send Email
 
@@ -124,16 +124,16 @@ Send an email over SMTP, plain text or HTML, to one or more recipients.
 | `from` | From | Required. Sender address. |
 | `to` | To | Required. Comma-separated, or an array of addresses from an upstream node; 50 recipients max. A comma inside quotes or `<angle brackets>` does not split, so `"Doe, John" <a@b.c>` is one recipient. Anything that is neither a string nor an array of strings fails with `INVALID_TO`. |
 | `subject` | Subject | Required. A missing or null value fails with `MISSING_SUBJECT`, and a value that is not text with `INVALID_SUBJECT`. An empty string is sent as an empty subject. |
-| `body` | Body | Required. A missing or null value fails with `MISSING_BODY`, and a value that is not text (a number, an object) with `INVALID_BODY`; convert it to text first. An empty string is sent as an empty body. |
+| `body` | Body | Required. A missing or null value fails with `MISSING_BODY`, and a value that is not text (a number, an object) with `INVALID_BODY`; convert it to text first. An empty string is sent as an empty body. At most 10 MiB; a longer body fails with `BODY_TOO_LARGE`. |
 | `html` | HTML | Send as HTML instead of plain text. Default off. |
-| `username` | Username | SMTP username, usually your email address. Set together with Password, or leave both empty for an unauthenticated relay. |
+| `username` | Username | SMTP username, usually your email address. Set together with Password, or leave both empty for an unauthenticated relay. A value that is not text fails with `INVALID_CREDENTIALS` instead of being sent without a login. |
 | `password` | Password | Resolved from Connections. |
 
 **Ports:** default (In → Out).
 
 **Output:** `sent`.
 
-**Gotcha:** Send Email is retried (when a retry policy is on) only when the server cannot have received the message: a connection that could not be made or dropped, a timeout, a login that failed temporarily, or a temporary `4xx` reply to the sender, a recipient or `DATA` (a greylisting `451`, for example). The send is tracked step by step, so it knows whether the message body was sent. A permanent refusal (`550`, `535`) fails with `SMTP_ERROR` and is not retried. After the body is sent, a temporary `4xx` reply also fails without a retry, and a connection that drops or times out then fails with `SMTP_DELIVERY_UNCERTAIN`: the email may or may not have been delivered, so check before sending it again. Each step before the body must be answered within 30 seconds (a silent server is a recoverable `SMTP_ERROR`); the body and the server's final reply get 120 seconds, after which the send is stopped with `SMTP_DELIVERY_UNCERTAIN`. If the host has several addresses, the next is tried when one cannot be connected.
+**Gotcha:** Send Email is retried (when a retry policy is on) only when the server cannot have received the message: a connection that could not be made or dropped, a timeout, a login that failed temporarily, or a temporary `4xx` reply to the sender, a recipient or `DATA` (a greylisting `451`, for example). The send is tracked step by step, so it knows whether the message body was sent. A permanent refusal (`550`, `535`) fails with `SMTP_ERROR` and is not retried. After the body is sent, a temporary `4xx` reply also fails without a retry, and a connection that drops or times out then fails with `SMTP_DELIVERY_UNCERTAIN`: the email may or may not have been delivered, so check before sending it again. Each step before the body must be answered within 30 seconds, and connecting, logging in and setting up the message together within 60 seconds (a silent or slow server is a recoverable `SMTP_ERROR`); the body and the server's final reply get 120 seconds, after which the send is stopped with `SMTP_DELIVERY_UNCERTAIN`. If the host has several addresses, the next is tried when one cannot be connected.
 
 ### Desktop Notification
 
@@ -157,7 +157,7 @@ Run SQL against SQLite, PostgreSQL, or MySQL, or key-value operations against Re
 
 | Field | Label | Notes |
 |---|---|---|
-| `db_type` | Db Type | `sqlite`, `postgres`, `mysql`, or `redis`. Default `sqlite`. |
+| `db_type` | Db Type | `sqlite`, `postgres`, `mysql`, or `redis`. Default `sqlite`. Any other value fails with `INVALID_CONFIG`. |
 | `db_path` | Database Path | SQLite only. Absolute path ending in `.db`, `.sqlite`, or `.sqlite3`. |
 | `connection_url` | Connection URL | Postgres/MySQL/Redis, e.g. `postgres://user@host/db`. A password written in the URL still works, but Password keeps it out of the workflow file. |
 | `password` | Password | Postgres/MySQL/Redis. Select a saved credential; it replaces any password in Connection URL. |
@@ -449,13 +449,13 @@ Send a prompt to an AI model, Claude, GPT, Gemini, or a local Ollama model, and 
 | `prompt` | Prompt | Required, unless the node has at least one readable attachment (for example a file-only Chat message), in which case a default instruction stands in for the missing text. |
 | `system` | System | System/persona instructions. |
 | `model` | Model | Model name, e.g. `gpt-5.6`, `claude-sonnet-5-5`, `gemini-3.8-flash`, `llama3`. Blank uses the provider's default (`gpt-5.6` for OpenAI, `claude-sonnet-5` for Anthropic, `gemini-3.6-flash` for Gemini; `local` has none and needs a name). A **Fetch Models** button queries the provider's `/models` endpoint and offers a dropdown; typing a name directly always still works if the fetch fails or the provider doesn't support it. On the desktop app, with Provider `local` pointed at an Ollama server, **Pull model** and **Delete model** buttons appear under it too ([Local Models](local-models.md#pulling-and-deleting-models)). |
-| `provider` | Provider | `auto`, `openai`, `anthropic`, `gemini`, or `local`. `auto` detects from Base URL, including local servers such as Ollama. |
-| `base_url` | Base URL | API base URL. Leave blank for OpenAI. Loopback and private-network addresses are allowed here specifically, for local models like Ollama. See [Local Models](local-models.md) for how to point this at one. |
+| `provider` | Provider | `auto`, `openai`, `anthropic`, `gemini`, or `local`. `auto` detects from Base URL, including local servers such as Ollama. Any other value fails with `INVALID_PROVIDER`. |
+| `base_url` | Base URL | API base URL. Leave blank for OpenAI. Loopback and private-network addresses are allowed here specifically, for local models like Ollama. See [Local Models](local-models.md) for how to point this at one. Public hosts work too, and the API key goes to whichever host you enter, so only enter a Base URL you trust. |
 | `api_key` | API Key | Resolved from Connections. |
-| `temperature` | Temperature | 0.0 (precise) to 2.0 (creative). Default 0.7. Claude accepts 0.0 to 1.0, so higher values are sent as 1.0. Models that take no temperature (OpenAI's GPT-5 and reasoning models, newer Claude models) refuse it, and the node then repeats the call once without it and says so in the log. |
-| `max_tokens` | Max Tokens | Default 2048. The real ceiling is whatever the provider/model you picked allows, not this field. Reasoning models count their thinking against it, so a reply can come back empty: the node then fails with `OUTPUT_TRUNCATED`; raise Max Tokens. |
-| `rate_limit_rpm` | Rate Limit (RPM) | Max requests per minute. 0 = unlimited. |
-| `timeout_secs` | Timeout (seconds) | How long to wait for the model's reply. Default 3600 (1 hour), range 10 to 86400. A reply that takes longer fails the node with `TIMEOUT`, which is not retried, even with a retry policy. Raise it for slow local models. |
+| `temperature` | Temperature | 0.0 (precise) to 2.0 (creative). Default 0.7. A value outside that range fails with `INVALID_CONFIG`. Claude accepts 0.0 to 1.0, so higher values are sent as 1.0. Models that take no temperature (OpenAI's GPT-5 and reasoning models, newer Claude models) refuse it, and the node then repeats the call once without it and says so in the log. |
+| `max_tokens` | Max Tokens | Default 2048; 0 fails with `INVALID_CONFIG`. The real ceiling is whatever the provider/model you picked allows, not this field. Reasoning models count their thinking against it, so a reply can come back empty: the node then fails with `OUTPUT_TRUNCATED`; raise Max Tokens. |
+| `rate_limit_rpm` | Rate Limit (RPM) | Waits 60 ÷ RPM seconds before each call (`1` adds a minute). It is a pause per node run, not a shared limit: loop iterations and parallel branches are not paced against each other. 0 = no pause. Cancelling the run ends the pause and the call. |
+| `timeout_secs` | Timeout (seconds) | How long to wait for the model's reply. Default 3600 (1 hour), range 10 to 86400. A reply that takes longer fails the node with `TIMEOUT`, which is not retried, even with a retry policy. Raise it for slow local models. The reply is not streamed, so on a network that drops idle connections a very long call can fail with `NETWORK_ERROR` before the provider answers; keep Max Tokens modest for such calls. |
 
 **Ports:** In → Success, Error. A second, "Files" input port accepts a files array wired from an upstream node (Image Generation, Collect Files, Text to File, or AI Memory's remembered files), merged with any static attachments configured on the node itself.
 
@@ -777,7 +777,7 @@ Pause the workflow for a fixed duration before continuing to the next node.
 
 | Field | Label | Notes |
 |---|---|---|
-| `duration` | Duration | How long to wait. Default 1. The wait is capped at one hour. |
+| `duration` | Duration | How long to wait. Default 1. The wait is capped at one hour: a longer value waits one hour, and the log line says so. Stopping the run ends the wait. |
 | `unit` | Unit | `ms`, `s`, `m`, or `h`. Default `s`. Any other value fails with `INVALID_CONFIG`. |
 
 **Ports:** default (In → Out).
@@ -789,7 +789,7 @@ Pause the workflow for a fixed duration, or check a field once and route to Done
 | Field | Label | Notes |
 |---|---|---|
 | `mode` | Mode | Required. `duration` (wait a fixed time) or `condition` (check once whether a value matches; no waiting). |
-| `duration_secs` | Duration (seconds) | Duration mode. Default 5. |
+| `duration_secs` | Duration (seconds) | Duration mode. Default 5. Values are kept between 0 and 3600 (one hour). |
 | `field` | Field | Condition mode. Dot-path into upstream node outputs, e.g. `node_http.status` or `node_http.items.0.id`. |
 | `expected` | Expected | Condition mode. The value Field must equal to leave through Done. `"200"` matches the number `200` and `"true"` matches `true`; other text compares exactly. A missing or null field never matches, even when Expected is blank. |
 | `poll_interval_secs` | Poll Interval (seconds) | No longer used. Still accepted so saved workflows load. |

@@ -68,17 +68,23 @@ fn parse_smtp_port(v: &Value) -> Result<u16, NodeError> {
 
 const MAX_RECIPIENTS: usize = 50;
 
+/// Largest `body` accepted, in bytes. Mail servers commonly refuse messages over 10 to 50 MB.
+const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+
 /// Limits for one send. The server gets `command` to answer each step before the
 /// message body is sent (RFC 5321 suggests minutes, far longer than a workflow
-/// should wait) and `body` to take the body and give its final reply.
+/// should wait), `setup` for all of those steps together, and `body` to take the
+/// body and give its final reply.
 #[derive(Clone, Copy)]
 struct Limits {
     command: std::time::Duration,
+    setup: std::time::Duration,
     body: std::time::Duration,
 }
 
 const LIMITS: Limits = Limits {
     command: std::time::Duration::from_secs(30),
+    setup: std::time::Duration::from_secs(60),
     body: std::time::Duration::from_secs(120),
 };
 
@@ -161,6 +167,19 @@ fn recipients(to: &Value) -> Result<Vec<String>, NodeError> {
     Ok(out)
 }
 
+/// An optional text field: absent, null and an empty string all mean "not set". Any other
+/// type is an error rather than being read as unset, so a mistyped value is not dropped.
+fn optional_text<'a>(cfg: &'a Value, field: &str, invalid_code: &str) -> Result<&'a str, NodeError> {
+    match &cfg[field] {
+        Value::Null => Ok(""),
+        Value::String(s) => Ok(s),
+        other => Err(NodeError::unrecoverable(
+            invalid_code,
+            format!("{field} must be a string (got {})", json_type(other)),
+        )),
+    }
+}
+
 /// A required text field: absent or null is `missing_code`, any other
 /// non-string is `invalid_code`. An empty string is a present value.
 fn required_text<'a>(
@@ -206,6 +225,12 @@ fn prepare(cfg: &Value) -> Result<Prepared, NodeError> {
     let to_list = recipients(&cfg["to"])?;
     let subject = required_text(cfg, "subject", "MISSING_SUBJECT", "INVALID_SUBJECT")?;
     let body = required_text(cfg, "body", "MISSING_BODY", "INVALID_BODY")?.to_string();
+    if body.len() > MAX_BODY_BYTES {
+        return Err(NodeError::unrecoverable(
+            "BODY_TOO_LARGE",
+            format!("body is {} bytes, over the {} MiB limit", body.len(), MAX_BODY_BYTES / (1024 * 1024)),
+        ));
+    }
     let html = cfg_bool_opt(&cfg["html"], "html")?.unwrap_or(false);
 
     let from_mbox = from_str.parse::<lettre::message::Mailbox>()
@@ -230,8 +255,8 @@ fn prepare(cfg: &Value) -> Result<Prepared, NodeError> {
         .body(body)
         .map_err(|e| NodeError::unrecoverable("BUILD_ERROR", format!("Failed to build email: {e}")))?;
 
-    let username = cfg["username"].as_str().unwrap_or("").to_string();
-    let password = cfg["password"].as_str().unwrap_or("").to_string();
+    let username = optional_text(cfg, "username", "INVALID_CREDENTIALS")?.to_string();
+    let password = optional_text(cfg, "password", "INVALID_CREDENTIALS")?.to_string();
     if username.is_empty() != password.is_empty() {
         return Err(NodeError::unrecoverable(
             "INCOMPLETE_CREDENTIALS",
@@ -296,28 +321,34 @@ fn classify(phase: Phase, e: &SmtpError) -> NodeError {
     )
 }
 
-fn timed_out(phase: Phase, what: &str, limit: std::time::Duration) -> NodeError {
+fn timed_out(phase: Phase, what: &str, limits: Limits) -> NodeError {
     if phase == Phase::Body {
         return NodeError::unrecoverable(
             "SMTP_DELIVERY_UNCERTAIN",
-            format!("SMTP server did not finish {what} within {} s and the send was stopped. The email may or may not have been delivered; check before sending it again.", limit.as_secs()),
+            format!("SMTP server did not finish {what} within {} s and the send was stopped. The email may or may not have been delivered; check before sending it again.", limits.body.as_secs()),
         );
     }
     NodeError::recoverable(
         "SMTP_ERROR",
-        format!("SMTP server did not answer {what} within {} s. The server never received the message, so trying again is safe.", limit.as_secs()),
+        format!("SMTP server did not answer {what} in time (up to {} s per step, {} s for connecting and setting up the message in total). The server never received the message, so trying again is safe.", limits.command.as_secs(), limits.setup.as_secs()),
     )
 }
 
-/// Runs one SMTP step under its time limit and names the failure by phase.
-async fn within<T, F>(limit: std::time::Duration, phase: Phase, what: &str, step: F) -> Result<T, NodeError>
+/// Runs one SMTP step under its time limit and names the failure by phase. A step before the
+/// body also stops at `setup_by`, the end of the budget for the whole setup.
+async fn within<T, F>(limits: Limits, setup_by: tokio::time::Instant, phase: Phase, what: &str, step: F) -> Result<T, NodeError>
 where
     F: std::future::Future<Output = Result<T, SmtpError>>,
 {
+    let limit = if phase == Phase::Body {
+        limits.body
+    } else {
+        limits.command.min(setup_by.saturating_duration_since(tokio::time::Instant::now()))
+    };
     match tokio::time::timeout(limit, step).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(e)) => Err(classify(phase, &e)),
-        Err(_) => Err(timed_out(phase, what, limit)),
+        Err(_) => Err(timed_out(phase, what, limits)),
     }
 }
 
@@ -346,10 +377,14 @@ async fn connect(
     tls: &lettre::transport::smtp::client::Tls,
     hello: &lettre::transport::smtp::extension::ClientId,
     limits: Limits,
+    setup_by: tokio::time::Instant,
 ) -> Result<lettre::transport::smtp::client::AsyncSmtpConnection, NodeError> {
     let mut last = None;
     for addr in addrs {
-        match within(limits.command, Phase::Connect, "the connection", open_connection(*addr, tls, hello)).await {
+        if tokio::time::Instant::now() >= setup_by {
+            break;
+        }
+        match within(limits, setup_by, Phase::Connect, "the connection", open_connection(*addr, tls, hello)).await {
             Ok(conn) => return Ok(conn),
             Err(e) if e.recoverable => last = Some(e),
             Err(e) => return Err(e),
@@ -373,10 +408,11 @@ async fn deliver_message(
     use lettre::transport::smtp::extension::{ClientId, Extension, MailBodyParameter, MailParameter};
 
     let hello = ClientId::default();
-    let mut conn = connect(addrs, tls, &hello, limits).await?;
+    let setup_by = tokio::time::Instant::now() + limits.setup;
+    let mut conn = connect(addrs, tls, &hello, limits, setup_by).await?;
 
     if let Some(credentials) = credentials {
-        within(limits.command, Phase::Auth, "the login", conn.auth(DEFAULT_MECHANISMS, credentials)).await?;
+        within(limits, setup_by, Phase::Auth, "the login", conn.auth(DEFAULT_MECHANISMS, credentials)).await?;
     }
 
     let envelope = message.envelope();
@@ -402,12 +438,12 @@ async fn deliver_message(
         mail_options.push(MailParameter::Body(MailBodyParameter::EightBitMime));
     }
 
-    within(limits.command, Phase::Envelope, "MAIL FROM", conn.command(Mail::new(envelope.from().cloned(), mail_options))).await?;
+    within(limits, setup_by, Phase::Envelope, "MAIL FROM", conn.command(Mail::new(envelope.from().cloned(), mail_options))).await?;
     for recipient in envelope.to() {
-        within(limits.command, Phase::Envelope, "RCPT TO", conn.command(Rcpt::new(recipient.clone(), vec![]))).await?;
+        within(limits, setup_by, Phase::Envelope, "RCPT TO", conn.command(Rcpt::new(recipient.clone(), vec![]))).await?;
     }
-    within(limits.command, Phase::Envelope, "DATA", conn.command(Data)).await?;
-    within(limits.body, Phase::Body, "the message body", conn.message(&raw)).await?;
+    within(limits, setup_by, Phase::Envelope, "DATA", conn.command(Data)).await?;
+    within(limits, setup_by, Phase::Body, "the message body", conn.message(&raw)).await?;
 
     let _ = tokio::time::timeout(QUIT_TIMEOUT, conn.quit()).await;
     Ok(())
@@ -516,6 +552,30 @@ mod send_tests {
         assert!(prepare(&c).is_ok());
     }
 
+    #[test]
+    fn credentials_that_are_not_text_are_refused_and_never_sent_unauthenticated() {
+        let with = |username: Value, password: Value| {
+            let mut c = valid_cfg();
+            c["username"] = username;
+            c["password"] = password;
+            c
+        };
+        for bad in [json!(123456), json!(true), json!({"p": 1})] {
+            assert_eq!(code_of(with(json!("me"), bad.clone())), "INVALID_CREDENTIALS", "{bad}");
+            assert_eq!(code_of(with(bad, json!("pw"))), "INVALID_CREDENTIALS");
+        }
+        assert_eq!(code_of(with(json!("me"), Value::Null)), "INCOMPLETE_CREDENTIALS");
+        assert!(prepare(&with(json!("me"), json!("pw"))).unwrap().credentials.is_some());
+        assert!(prepare(&with(Value::Null, json!(""))).unwrap().credentials.is_none());
+    }
+
+    #[test]
+    fn a_body_over_the_size_limit_is_refused_before_any_connection() {
+        let mut c = valid_cfg();
+        c["body"] = json!("x".repeat(MAX_BODY_BYTES + 1));
+        assert_eq!(code_of(c), "BODY_TOO_LARGE");
+    }
+
     #[tokio::test]
     async fn config_errors_surface_before_the_dns_lookup() {
         let cfg = json!({
@@ -538,6 +598,7 @@ mod send_tests {
         RefuseAfterBody,
         DropAfterBody,
         StallAfterBody,
+        SlowReplies,
     }
 
     async fn fake_smtp(script: Script) -> std::net::SocketAddr {
@@ -559,6 +620,9 @@ mod send_tests {
                     return;
                 }
                 let verb = line.trim_end().to_ascii_uppercase();
+                if matches!(script, Script::SlowReplies) {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
                 if verb.starts_with("EHLO") {
                     let reply: &[u8] = if matches!(script, Script::BadLogin) {
                         b"250-fake\r\n250 AUTH PLAIN\r\n"
@@ -604,6 +668,7 @@ mod send_tests {
 
     const TEST_LIMITS: Limits = Limits {
         command: std::time::Duration::from_millis(400),
+        setup: std::time::Duration::from_secs(5),
         body: std::time::Duration::from_millis(400),
     };
 
@@ -646,6 +711,19 @@ mod send_tests {
         let e = failure_of(Script::StallAtMail).await;
         assert_eq!(shape(&e), ("SMTP_ERROR", true));
         assert!(e.message.contains("MAIL FROM"), "{}", e.message);
+    }
+
+    #[tokio::test]
+    async fn steps_that_each_answer_in_time_still_stop_at_the_total_setup_limit() {
+        let addr = fake_smtp(Script::SlowReplies).await;
+        let limits = Limits { command: std::time::Duration::from_secs(2), setup: std::time::Duration::from_millis(500), ..TEST_LIMITS };
+        let started = std::time::Instant::now();
+        let e = deliver_message(&[addr], &lettre::transport::smtp::client::Tls::None, None, &test_message(), limits)
+            .await
+            .expect_err("four 300 ms steps do not fit in 500 ms");
+        assert_eq!(shape(&e), ("SMTP_ERROR", true));
+        assert!(e.message.contains("in total"), "{}", e.message);
+        assert!(started.elapsed() < std::time::Duration::from_millis(1200), "{:?}", started.elapsed());
     }
 
     #[tokio::test]

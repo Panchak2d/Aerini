@@ -57,6 +57,8 @@ const labels = (): string[] =>
 
 const press = (el: Element): void => {
   el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+  el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+  el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
 };
 
 const keydown = (key: string): void => {
@@ -161,6 +163,35 @@ describe("wire menu", () => {
     menu.showWire(0, 0, conn, { x: 1, y: 1 });
     press(document.querySelector("#canvas-ctx-menu [role=menuitem]")!);
     expect(c.onInsertOnWireRequest).toHaveBeenCalledWith(conn, { sx: 12, sy: 22 });
+  });
+});
+
+describe("pointer activation", () => {
+  it("does not run a row on a right or middle press, and keeps the menu open", () => {
+    const c = fakeCanvas();
+    new ContextMenu(c as unknown as Canvas).showWire(0, 0, {} as Connector, { x: 1, y: 1 });
+    const del = document.querySelectorAll("#canvas-ctx-menu [role=menuitem]")[1];
+
+    for (const button of [1, 2]) del.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button }));
+    const native = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 });
+    del.dispatchEvent(native);
+
+    expect(c.deleteConnector).not.toHaveBeenCalled();
+    expect(native.defaultPrevented).toBe(true);
+    expect(document.getElementById("canvas-ctx-menu")).not.toBeNull();
+  });
+
+  it("does not run a row when the primary button is pressed on it but released elsewhere", () => {
+    const c = fakeCanvas();
+    new ContextMenu(c as unknown as Canvas).showWire(0, 0, {} as Connector, { x: 1, y: 1 });
+    const del = document.querySelectorAll("#canvas-ctx-menu [role=menuitem]")[1];
+
+    const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 });
+    del.dispatchEvent(down);
+    document.body.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0 }));
+
+    expect(down.defaultPrevented).toBe(true);
+    expect(c.deleteConnector).not.toHaveBeenCalled();
   });
 });
 

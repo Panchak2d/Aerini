@@ -67,8 +67,8 @@ export class ContextMenu {
       actions.set(el, run);
       stops.push(el);
       el.tabIndex = -1;
-      el.addEventListener("mousedown", (e) => { e.preventDefault(); run(); });
-      el.addEventListener("click", (e) => { if (e.detail === 0) run(); });
+      el.addEventListener("mousedown", (e) => e.preventDefault());
+      el.addEventListener("click", () => run());
     };
 
     fill({
@@ -175,6 +175,7 @@ export class ContextMenu {
           break;
       }
     });
+    menu.addEventListener("contextmenu", (e) => e.preventDefault());
     menu.addEventListener("focusout", (e) => {
       const to = e.relatedTarget;
       if (to instanceof Node && !menu.contains(to)) closeMenu(false);

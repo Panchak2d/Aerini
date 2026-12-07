@@ -116,10 +116,14 @@ fn parse_field(field: &str, label: &str, min: u32, max: u32) -> Result<u64, Stri
             ));
         }
 
+        let step = step.unwrap_or(1);
         let mut v = lo;
         while v <= hi {
             set |= 1u64 << v;
-            v += step.unwrap_or(1);
+            match v.checked_add(step) {
+                Some(next) => v = next,
+                None => break,
+            }
         }
     }
     Ok(set)
@@ -268,6 +272,13 @@ mod tests {
         assert!(parse_field("0", "day-of-month", 1, 31).is_err());
         assert!(parse_field("24", "hour", 0, 23).is_err());
         assert!(parse_field("1-13", "month", 1, 12).is_err());
+    }
+
+    #[test]
+    fn step_larger_than_the_range_keeps_only_the_start() {
+        assert_eq!(parse_field("5-59/4294967295", "minute", 0, 59).unwrap(), bits(&[5]));
+        assert_eq!(parse_field("*/4294967295", "minute", 0, 59).unwrap(), bits(&[0]));
+        assert_eq!(parse_field("*/60", "minute", 0, 59).unwrap(), bits(&[0]));
     }
 
     #[test]

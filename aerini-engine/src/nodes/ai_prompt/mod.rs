@@ -135,10 +135,22 @@ impl Node for AiPromptNode {
             Ok(v) => v.unwrap_or(0.7),
             Err(e) => return NodeOutput::failure(e),
         };
+        if !(0.0..=2.0).contains(&temperature) {
+            return NodeOutput::failure(NodeError::unrecoverable(
+                "INVALID_CONFIG",
+                format!("temperature must be between 0.0 and 2.0, got {temperature}"),
+            ));
+        }
         let max_tokens = match cfg_u64_opt(&input.input["max_tokens"], "max_tokens") {
             Ok(v) => v.unwrap_or(2048),
             Err(e) => return NodeOutput::failure(e),
         };
+        if max_tokens == 0 {
+            return NodeOutput::failure(NodeError::unrecoverable(
+                "INVALID_CONFIG",
+                "max_tokens must be at least 1",
+            ));
+        }
         let rate_limit = match cfg_u64_opt(&input.input["rate_limit_rpm"], "rate_limit_rpm") {
             Ok(v) => v.unwrap_or(0),
             Err(e) => return NodeOutput::failure(e),
@@ -151,9 +163,15 @@ impl Node for AiPromptNode {
         let user_url_raw = input.input["base_url"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("");
         let raw_provider = input.input["provider"].as_str().unwrap_or("auto");
         let provider_id: &str = match raw_provider {
-            "anthropic" | "gemini" | "openai" | "local" => raw_provider,
-            _ => crate::provider::ProviderRegistry::detect_from_url(user_url_raw),
+            "" | "auto" => crate::provider::ProviderRegistry::detect_from_url(user_url_raw),
+            explicit => explicit,
         };
+        if !matches!(provider_id, "anthropic" | "gemini" | "openai" | "local") {
+            return NodeOutput::failure(NodeError::unrecoverable(
+                "INVALID_PROVIDER",
+                format!("provider must be auto, openai, anthropic, gemini or local, got \"{provider_id}\""),
+            ));
+        }
         let base_url = crate::provider::ProviderRegistry::resolve_base_url(provider_id, user_url_raw);
 
         // No default model exists for "local" — a blank model would otherwise
@@ -186,23 +204,37 @@ impl Node for AiPromptNode {
             return NodeOutput::failure(NodeError::unrecoverable("SSRF_BLOCKED", e));
         }
 
-        if rate_limit > 0 {
-            let delay_ms = 60_000_u64.saturating_div(rate_limit);
-            if delay_ms > 0 {
-                sleep(Duration::from_millis(delay_ms)).await;
-            }
-        }
-
         if !pa.warning.is_empty() {
             system.push_str(&pa.warning);
         }
 
         let client = crate::provider::shared_ai_client();
 
-        let mut output = match provider_id {
-            "anthropic" => anthropic::call_anthropic(client, &base_url, &api_key, &model, &system, &prompt, temperature, max_tokens, &pa.images, &pa.docs, timeout).await,
-            "gemini"    => gemini::call_gemini(client, &base_url, &api_key, &model, &system, system_provided, &prompt, temperature, max_tokens, &pa.images, &pa.docs, timeout).await,
-            _           => openai::call_openai_compatible(client, &base_url, &api_key, &model, &system, &prompt, temperature, max_tokens, &pa.images, &pa.docs, provider_id, timeout).await,
+        // The pre-call delay and the model call are both raced against the run's
+        // cancel token: dropping the request future closes the connection, so a
+        // cancelled run neither waits out the delay nor keeps a long call going.
+        let call = async {
+            if rate_limit > 0 {
+                let delay_ms = 60_000_u64.saturating_div(rate_limit);
+                if delay_ms > 0 {
+                    sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
+            match provider_id {
+                "anthropic" => anthropic::call_anthropic(client, &base_url, &api_key, &model, &system, &prompt, temperature, max_tokens, &pa.images, &pa.docs, timeout).await,
+                "gemini"    => gemini::call_gemini(client, &base_url, &api_key, &model, &system, system_provided, &prompt, temperature, max_tokens, &pa.images, &pa.docs, timeout).await,
+                _           => openai::call_openai_compatible(client, &base_url, &api_key, &model, &system, &prompt, temperature, max_tokens, &pa.images, &pa.docs, provider_id, timeout).await,
+            }
+        };
+        let mut output = match &input.cancel_token {
+            Some(token) => tokio::select! {
+                _ = token.cancelled() => NodeOutput::failure(NodeError::unrecoverable(
+                    crate::executor::CANCEL_ERROR_CODE,
+                    "Run cancelled by user",
+                )),
+                out = call => out,
+            },
+            None => call.await,
         };
         if !pa.logs.is_empty() {
             output.logs.extend(pa.logs);
@@ -395,6 +427,38 @@ mod tests {
             assert_ne!(err.code, "SSRF_BLOCKED", "loopback base_url must be allowed under SsrfPolicy::AllowLocal");
         }
         assert!(out.success, "request should reach the local mock server and succeed: {:?}", out.error);
+    }
+
+    #[tokio::test]
+    async fn cancelled_run_stops_during_rate_limit_delay() {
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        let mut input = make_input(json!({
+            "prompt": "hi", "provider": "openai", "base_url": "http://127.0.0.1:9", "rate_limit_rpm": 1
+        }));
+        input.cancel_token = Some(token);
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), AiPromptNode.execute(input))
+            .await
+            .expect("a cancelled run must not wait out the 60 s delay");
+        assert_eq!(out.error.expect("must carry NodeError").code, crate::executor::CANCEL_ERROR_CODE);
+    }
+
+    #[tokio::test]
+    async fn unknown_provider_is_refused_instead_of_falling_back_to_openai() {
+        let out = AiPromptNode.execute(make_input(json!({ "prompt": "hi", "provider": "Anthropic" }))).await;
+        let err = out.error.expect("must carry NodeError");
+        assert_eq!(err.code, "INVALID_PROVIDER");
+        assert!(!err.recoverable);
+    }
+
+    #[tokio::test]
+    async fn out_of_range_temperature_and_zero_max_tokens_fail_before_any_request() {
+        for cfg in [json!({ "temperature": 5 }), json!({ "temperature": -1 }), json!({ "max_tokens": 0 })] {
+            let mut v = json!({ "prompt": "hi", "provider": "openai", "base_url": "http://127.0.0.1:9" });
+            v.as_object_mut().unwrap().extend(cfg.as_object().unwrap().clone());
+            let out = AiPromptNode.execute(make_input(v)).await;
+            assert_eq!(out.error.expect("must carry NodeError").code, "INVALID_CONFIG");
+        }
     }
 
     /// `list_models` (the model-discovery dispatch function) must run the

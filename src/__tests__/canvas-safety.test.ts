@@ -141,14 +141,14 @@ describe("serialize — dangling edge filter", () => {
 
 // ---------------------------------------------------------------------------
 // deserialize must not trust an imported node/edge id verbatim: a bad-format
-// or duplicate id is replaced with the same generated scheme already used
-// for an absent id, and a dangling edge is still dropped — both now
-// reported via importWarnings instead of failing silently.
+// or duplicate id is replaced with the same generated scheme used for an
+// absent id, and a dangling edge is dropped — both are reported via
+// importWarnings.
 // ---------------------------------------------------------------------------
 
 describe("deserialize — imported id validation", () => {
   it("normal case: well-formed, unique ids pass through unchanged with no warnings", () => {
-    const doc = { id: "wf1", name: "Test", nodes: [{ id: "n1" }, { id: "n2" }], edges: [{ id: "e1", from_node: "n1", to_node: "n2" }] };
+    const doc = { id: "wf1", name: "Test", nodes: [{ id: "n1", name: "First" }, { id: "n2", name: "Second" }], edges: [{ id: "e1", from_node: "n1", to_node: "n2" }] };
     const rt = deserialize(JSON.stringify(doc));
     expect([...rt.nodes.keys()]).toEqual(["n1", "n2"]);
     expect([...rt.connectors.keys()]).toEqual(["e1"]);

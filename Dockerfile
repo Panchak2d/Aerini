@@ -13,7 +13,7 @@ RUN rustup target add x86_64-unknown-linux-musl
 # repo-root NODE_VERSION file below, shared with scripts/fetch-node-binaries.sh
 # (desktop) so both fetch from one source instead of two separate pins.
 # Official nodejs.org Linux builds are glibc/libstdc++ dynamically linked, not
-# static — this is why the runtime stage below is cc-debian12, not static-debian12.
+# static — this is why the runtime stage below is cc-debian13, not static-debian13.
 # The official build embeds a full native debug symbol table; strip removes it
 # (native debug metadata only, never touches V8/JS execution) — binutils is
 # installed above for this. The post-strip --version check confirms the binary
@@ -67,7 +67,7 @@ RUN mkdir -p /data && chown 65532:65532 /data
 # aerini-server itself is a statically linked MUSL binary and would be happy on
 # distroless/static, but the bundled Node.js binary below is not — official
 # nodejs.org Linux builds are dynamically linked against glibc and libstdc++.
-# cc-debian12 is distroless/static plus exactly those two libraries (it exists
+# cc-debian13 is distroless/static plus exactly those two libraries (it exists
 # specifically for C++-linked runtimes), still no shell, no package manager.
 # The nonroot variant runs as uid 65532 automatically — no useradd needed.
 #
@@ -77,7 +77,7 @@ RUN mkdir -p /data && chown 65532:65532 /data
 # not by the container process itself.
 FROM busybox:1.38-musl@sha256:ea2b9914a16a4ac1981994af97b318f7c7d4db76b580c56177f08bf76f4a0be8 AS busybox
 
-FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
 
 COPY --from=busybox  /bin/wget                                                    /usr/local/bin/wget
 COPY --from=builder  /app/target/x86_64-unknown-linux-musl/release/aerini-server  /usr/local/bin/aerini-server
