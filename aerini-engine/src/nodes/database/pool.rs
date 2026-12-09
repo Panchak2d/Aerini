@@ -661,10 +661,10 @@ mod cache_cap_tests {
         let in_query = format!("{:?}", pg_connect_options("postgres://u@db.example/app?password=queried").unwrap());
         std::env::remove_var("PGPASSWORD");
 
-        assert!(!bare.contains("ambient-secret"), "got: {bare}");
-        assert!(bare.contains("password: Some(\"\")"), "got: {bare}");
-        assert!(in_url.contains("password: Some(\"given\")"), "got: {in_url}");
-        assert!(in_query.contains("password: Some(\"queried\")"), "got: {in_query}");
+        assert!(!bare.contains("ambient-secret"), "bare options unexpectedly contained ambient password");
+        assert!(bare.contains("password: Some(\"\")"), "bare options did not force empty password");
+        assert!(in_url.contains("password: Some(\"given\")"), "URL password was not preserved in parsed options");
+        assert!(in_query.contains("password: Some(\"queried\")"), "query password was not preserved in parsed options");
     }
 
     #[test]
