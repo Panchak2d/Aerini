@@ -82,8 +82,8 @@ pub struct RunSummary {
     pub duration_ms: i64,
 }
 
-/// A persisted [`PerformanceReport`], linked to its `run_history` row by 'id'
-
+/// A persisted [`PerformanceReport`], linked to its `run_history` row by `id`.
+/// Deleting a run deletes its report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerformanceReportRecord {
     pub id: String,
@@ -110,6 +110,40 @@ pub(super) fn row_to_run(row: &rusqlite::Row) -> rusqlite::Result<RunRecord> {
         result_json:   run_history::expand_result_json(row.get(6)?),
         status:        row.get(7)?,
     })
+}
+
+/// True for an error caused by one row's stored value having a type or range
+/// the reader does not accept (SQLite lets any column hold any type), as
+/// opposed to a failure of the database itself.
+fn is_unreadable_row(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..)
+            | rusqlite::Error::Utf8Error(..)
+    )
+}
+
+/// Collects a listing's rows, skipping and logging any row whose stored value
+/// cannot be read, so one corrupt row does not empty the whole list. Any other
+/// error (I/O, locked database) still fails the call, so a list is never
+/// silently cut short.
+pub(super) fn collect_readable<T>(
+    rows: impl Iterator<Item = rusqlite::Result<T>>,
+    what: &str,
+) -> Result<Vec<T>, String> {
+    let mut items = Vec::new();
+    for row in rows {
+        match row {
+            Ok(item) => items.push(item),
+            Err(e) if is_unreadable_row(&e) => {
+                tracing::warn!(error = %e, kind = what, "skipped a row that could not be read");
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(items)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -754,6 +788,189 @@ mod tests {
         assert_eq!(got[0].ran_at, "2024-01-01T00:00:03Z");
         assert!(!got[1].success);
         assert!(db.recent_run_summaries("other-wf", 10).unwrap().is_empty());
+
+        cleanup(&path);
+    }
+
+    fn run_with(id: &str, ran_at: &str, success: bool, status: &str) -> RunRecord {
+        let mut run = run_with_result(id, &serde_json::json!({ "node_outputs": {} }));
+        run.ran_at = ran_at.to_string();
+        run.success = success;
+        run.status = status.to_string();
+        run
+    }
+
+    fn report_for(workflow_id: &str, started_at_ms: u64) -> PerformanceReport {
+        PerformanceReport {
+            workflow_id: workflow_id.to_string(),
+            status: crate::perf_monitor::PerfStatus::Success,
+            started_at_ms,
+            finished_at_ms: started_at_ms + 1,
+            duration_ms: 1,
+            sampling_interval_ms: 150,
+            baseline_bytes: 0,
+            final_bytes: 0,
+            peak_bytes: 0,
+            peak_at_ms: 0,
+            minimum_bytes: 0,
+            average_bytes: 0,
+            delta_bytes: 0,
+            sample_count: 0,
+            history: vec![],
+        }
+    }
+
+    #[test]
+    fn failed_filter_and_summaries_leave_out_runs_without_an_outcome() {
+        let path = temp_path("run_outcomes");
+        cleanup(&path);
+        let db = WorkflowDb::open(&path, 8).expect("open failed");
+        db.save_run(&run_with("ok",  "2024-01-01T00:00:01Z", true,  "success")).unwrap();
+        db.save_run(&run_with("bad", "2024-01-01T00:00:02Z", false, "failed")).unwrap();
+        db.save_run(&run_with("old", "2024-01-01T00:00:03Z", false, "complete")).unwrap();
+        db.save_run(&run_with("cut", "2024-01-01T00:00:04Z", false, "interrupted")).unwrap();
+        db.save_run_started("live", "wf-1", "Chat", "2024-01-01T00:00:05Z").unwrap();
+
+        let ids = |filter: &str| -> Vec<String> {
+            db.list_runs("wf-1", 0, 10, filter).unwrap().into_iter().map(|r| r.id).collect()
+        };
+        assert_eq!(ids("failed"), ["old", "bad"]);
+        assert_eq!(ids("success"), ["ok"]);
+        assert_eq!(ids("all").len(), 5);
+        assert_eq!(db.recent_run_summaries("wf-1", 10).unwrap().len(), 3);
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn deleting_runs_deletes_their_performance_reports() {
+        let path = temp_path("reports_follow_runs");
+        cleanup(&path);
+        let db = WorkflowDb::open(&path, 8).expect("open failed");
+        for (run_id, workflow_id) in [("a1", "wf-1"), ("a2", "wf-1"), ("a3", "wf-1"), ("b1", "wf-2")] {
+            let mut run = run_with(run_id, "2024-01-01T00:00:01Z", true, "success");
+            run.workflow_id = workflow_id.to_string();
+            db.save_run(&run).unwrap();
+            db.save_performance_report(run_id, &report_for(workflow_id, 1)).unwrap();
+        }
+
+        db.delete_run("a1").unwrap();
+        assert!(db.get_performance_report("a1").unwrap().is_none());
+        assert!(db.get_performance_report("a2").unwrap().is_some());
+
+        db.delete_runs_for_workflow("wf-1").unwrap();
+        assert!(db.get_performance_report("a2").unwrap().is_none());
+        assert!(db.get_performance_report("a3").unwrap().is_none());
+        assert!(db.get_performance_report("b1").unwrap().is_some(), "another workflow's report stays");
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn trimming_run_history_deletes_the_reports_of_the_trimmed_runs() {
+        let path = temp_path("reports_follow_trim");
+        cleanup(&path);
+        {
+            let db = WorkflowDb::open(&path, 8).expect("open failed");
+            db.set_setting("run_history_limit", "2").unwrap();
+        }
+        let db = WorkflowDb::open(&path, 8).expect("reopen failed");
+
+        // Only the two oldest runs have a report, so the reports' own limit
+        // never trims them: only the run trim can remove them.
+        for i in 1..=4u64 {
+            let run_id = format!("r{i}");
+            db.save_run(&run_with(&run_id, &format!("2024-01-01T00:00:0{i}Z"), true, "success")).unwrap();
+            if i <= 2 {
+                db.save_performance_report(&run_id, &report_for("wf-1", i)).unwrap();
+            }
+        }
+
+        let kept: Vec<String> = db.list_runs("wf-1", 0, 10, "all").unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(kept, ["r4", "r3"]);
+        for gone in ["r1", "r2"] {
+            assert!(db.get_performance_report(gone).unwrap().is_none(), "{gone} report must go with its run");
+        }
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn deleting_a_workflow_deletes_its_chat_sessions_and_performance_reports() {
+        let path = temp_path("delete_workflow_all_data");
+        cleanup(&path);
+        let db = WorkflowDb::open(&path, 8).expect("open failed");
+        for workflow_id in ["wf-1", "wf-2"] {
+            db.save(&crate::model::Workflow::new(workflow_id, "Chat")).unwrap();
+            let session = ChatSessionMeta {
+                id: format!("s-{workflow_id}"),
+                workflow_id: workflow_id.to_string(),
+                name: "n".to_string(),
+                created_at: 1,
+            };
+            let message = ChatMessageRecord {
+                id: format!("m-{workflow_id}"),
+                role: "user".to_string(),
+                text: Some("hi".to_string()),
+                images: None,
+                attachments: None,
+                timestamp: 2,
+            };
+            db.append_chat_message(&session, &message).unwrap();
+            db.save_performance_report(&format!("r-{workflow_id}"), &report_for(workflow_id, 1)).unwrap();
+        }
+
+        db.delete("wf-1").unwrap();
+
+        assert!(db.list_chat_session_meta("wf-1").unwrap().is_empty());
+        assert!(db.load_chat_messages("s-wf-1").unwrap().is_empty());
+        assert!(db.get_performance_report("r-wf-1").unwrap().is_none());
+        assert_eq!(db.list_chat_session_meta("wf-2").unwrap().len(), 1);
+        assert!(db.get_performance_report("r-wf-2").unwrap().is_some());
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn listings_skip_a_row_with_an_unreadable_value_and_return_the_rest() {
+        use crate::scheduler::{ScheduledJobRow, SchedulerDb};
+
+        let path = temp_path("unreadable_rows");
+        cleanup(&path);
+        let db = WorkflowDb::open(&path, 8).expect("open failed");
+        db.save_run(&run_with("good", "2024-01-01T00:00:01Z", true, "success")).unwrap();
+        db.scheduler_upsert(&ScheduledJobRow {
+            workflow_id:   "good-job".to_string(),
+            workflow_name: "Good".to_string(),
+            trigger_kind:  "{}".to_string(),
+            status:        "active".to_string(),
+            always_on:     false,
+            run_count:     0,
+            last_run_at:   None,
+            next_run_at:   None,
+            last_error:    None,
+            created_at:    "2024-01-01T00:00:00Z".to_string(),
+        }).unwrap();
+        {
+            let conn = db.pool.get().unwrap();
+            conn.execute(
+                "INSERT INTO run_history (id, workflow_id, workflow_name, ran_at, success, duration_ms, result_json, status)
+                 VALUES ('bad', 'wf-1', 'Chat', '2024-01-01T00:00:09Z', 'yes', 0, '{}', 'success')",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO scheduled_jobs (workflow_id, workflow_name, trigger_kind, status, always_on, run_count, created_at)
+                 VALUES ('bad-job', 'Bad', '{}', 'active', 0, 'many', '2024-01-01T00:00:00Z')",
+                [],
+            ).unwrap();
+        }
+
+        let runs = db.list_runs("wf-1", 0, 10, "all").unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, "good");
+        assert_eq!(db.scheduler_list_all().unwrap().len(), 1);
+        let (items, total) = db.scheduler_list_paginated(0, 10).unwrap();
+        assert_eq!((items.len(), total), (1, 2));
 
         cleanup(&path);
     }

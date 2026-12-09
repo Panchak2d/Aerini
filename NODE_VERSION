@@ -1,10 +1,24 @@
-24.19.0
+24.22.3
 
 # Single source of truth for the Node.js version bundled with Aerini (desktop
 # sidecar and the server's Docker image). scripts/fetch-node-binaries.sh and
 # the Dockerfile's builder-stage fetch both read this file instead of each
-# hardcoding the version separately. Only the first line is parsed; it must
-# be a bare semver (e.g. 24.19.0), no "v" prefix, no surrounding text.
+# hardcoding the version separately. Only the first line is the version; it must
+# be a bare semver (e.g. 24.22.3), no "v" prefix, no surrounding text.
+#
+# Pinned SHA-256 of the release archive the Docker image downloads, in
+# `sha256sum` format (hash, two spaces, file name). The Dockerfile checks the
+# download against this line only, never against a checksum file fetched from
+# the same origin as the archive. The file name carries the version, so a
+# version bump without a matching new hash fails the build instead of
+# accepting an unpinned download.
+4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb  node-v24.22.3-linux-x64.tar.xz
+#
+# Bump procedure: change the first line, then replace the hash above with the
+# `node-v<version>-linux-x64.tar.xz` line from that release's SHASUMS256.txt
+# (https://nodejs.org/dist/v<version>/SHASUMS256.txt, signed by the Node.js
+# release keys listed in https://github.com/nodejs/release-keys). Cross-check it
+# against the release announcement on nodejs.org/en/blog/release/.
 #
 # Bump triggers:
 #   - Node security release affecting the active line (see

@@ -88,7 +88,7 @@ Each entry records whether it succeeded, how long it took, and the full result, 
 Two extra things worth knowing:
 
 - **Replay** reruns a past entry using that exact run's recorded trigger data (the payload a Webhook received, or the timestamp a Schedule fired at), so you can test against a real historical case without waiting for it to happen again. Everything downstream of the trigger still executes live against today's workflow, so the result can differ if you've edited anything since. A run whose trigger output was too large to keep (see above) can't be replayed.
-- A run that never finished, because Aerini was force-quit or crashed mid-execution, shows up as **Interrupted** rather than a pass or fail, and can't be replayed since it has no recorded output.
+- A run that never finished, because Aerini was force-quit or crashed mid-execution, shows up as **Interrupted** rather than a pass or fail, and can't be replayed since it has no recorded output. Interrupted runs, and runs still in progress, appear only in the unfiltered History list, not under the success or failure filter.
 
 ## Unattended execution and dangerous nodes
 

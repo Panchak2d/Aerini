@@ -44,6 +44,7 @@ export function showExportServerPanel(
   toast: (msg: string, level?: "info" | "error" | "success") => void
 ): void {
   const existing = document.getElementById("export-server-panel-overlay");
+  if (existing?.querySelector('[aria-busy="true"]')) return;
   if (existing) { existing.remove(); }
 
   const outputDrawer = document.getElementById("output-drawer");
@@ -65,6 +66,7 @@ export function showExportServerPanel(
   document.body.appendChild(overlay);
 
   const closePanel = () => {
+    if (panel.getAttribute("aria-busy") === "true") return;
     document.removeEventListener("keydown", onEsc, true);
     overlay.remove();
   };
@@ -101,10 +103,10 @@ export function showExportServerPanel(
 
   Promise.all([
     invoke<ValidateResult>("validate_workflow_for_export", { workflowId }),
-    invoke<CredentialEntry[]>("list_credentials").catch(() => [] as CredentialEntry[]),
+    invoke<CredentialEntry[]>("list_credentials").catch(() => null),
   ])
     .then(([result, storedCreds]) => {
-      const filledIds = new Set(storedCreds.map(c => c.id));
+      const filledIds = storedCreds ? new Set(storedCreds.map(c => c.id)) : null;
       renderReady(panel, workflowId, result, filledIds, toast);
     })
     .catch(err => renderError(panel, String(err)));
@@ -124,7 +126,7 @@ function renderReady(
   panel:      HTMLElement,
   workflowId: string,
   result:     ValidateResult,
-  filledIds:  Set<string>,
+  filledIds:  Set<string> | null,
   toast:      (msg: string, level?: "info" | "error" | "success") => void
 ): void {
   const loading = panel.querySelector<HTMLElement>("#esp-loading");
@@ -133,20 +135,27 @@ function renderReady(
   if (!content) return;
   content.hidden = false;
 
-  const anyEmpty = result.credentials.some(c => !filledIds.has(c.credential_id));
+  const anyEmpty = filledIds !== null && result.credentials.some(c => !filledIds.has(c.credential_id));
+
+  const credWarning = filledIds === null
+    ? `<p class="esp-cred-warning">⚠ Could not read the stored credentials, so their status is unknown. Check them in the Credentials panel before deploying.</p>`
+    : anyEmpty ? `<p class="esp-cred-warning">⚠ Fill the credentials marked below before deploying.</p>` : "";
 
   const credRows = result.credentials.length === 0
     ? `<p class="esp-note">This workflow uses no credentials.</p>`
-    : `${anyEmpty ? `<p class="esp-cred-warning">⚠ Fill the credentials marked below before deploying.</p>` : ""}
+    : `${credWarning}
       <table class="esp-cred-table">
         <thead><tr><th>Status</th><th>Credential</th><th>Environment variable</th><th>Used by</th></tr></thead>
         <tbody>
           ${result.credentials.map(c => {
-            const filled   = filledIds.has(c.credential_id);
-            const statusEl = filled
-              ? `<span class="esp-cred-ok"  title="Credential is filled" data-tooltip="Credential is filled">✓</span>`
-              : `<span class="esp-cred-warn" title="Credential is empty" data-tooltip="Credential is empty">⚠</span>`;
-            return `<tr class="${filled ? "" : "esp-cred-row--empty"}">
+            const unknown  = filledIds === null;
+            const filled   = filledIds?.has(c.credential_id) ?? false;
+            const statusEl = unknown
+              ? `<span class="esp-muted" title="Status unknown" data-tooltip="Status unknown">?</span>`
+              : filled
+                ? `<span class="esp-cred-ok"  title="Credential is filled" data-tooltip="Credential is filled">✓</span>`
+                : `<span class="esp-cred-warn" title="Credential is empty" data-tooltip="Credential is empty">⚠</span>`;
+            return `<tr class="${unknown || filled ? "" : "esp-cred-row--empty"}">
               <td class="esp-cred-status">${statusEl}</td>
               <td>${escapeHtml(c.credential_id)}</td>
               <td><code>${escapeHtml(c.env_var_name)}</code></td>
@@ -299,11 +308,25 @@ function renderReady(
   tabLinux?.addEventListener("click",  () => activateTab("linux"));
   tabDocker?.addEventListener("click", () => activateTab("docker"));
 
-  // Linux generate
+  const closeBtn          = panel.querySelector<HTMLButtonElement>(".panel-close-btn");
   const generateLinuxBtn  = content.querySelector<HTMLButtonElement>("#esp-generate-linux-btn");
   const generatingLinuxEl = content.querySelector<HTMLElement>("#esp-generating-linux");
   const successLinuxEl    = content.querySelector<HTMLElement>("#esp-success-linux");
   const portLinuxEl       = content.querySelector<HTMLInputElement>("#esp-port-linux");
+  const generateDockerBtn  = content.querySelector<HTMLButtonElement>("#esp-generate-docker-btn");
+  const generatingDockerEl = content.querySelector<HTMLElement>("#esp-generating-docker");
+  const successDockerEl    = content.querySelector<HTMLElement>("#esp-success-docker");
+  const portDockerEl       = content.querySelector<HTMLInputElement>("#esp-port-docker");
+
+  // One build at a time, and the panel stays open until it ends: the run secret
+  // is shown only here, once the save dialog returns.
+  const setBuilding = (on: boolean, indicator: HTMLElement | null) => {
+    panel.setAttribute("aria-busy", String(on));
+    if (closeBtn) closeBtn.disabled = on;
+    if (generateLinuxBtn) generateLinuxBtn.disabled = on;
+    if (generateDockerBtn) generateDockerBtn.disabled = on;
+    if (indicator) indicator.hidden = !on;
+  };
 
   generateLinuxBtn?.addEventListener("click", async () => {
     const port = parseInt(portLinuxEl?.value ?? "7700", 10);
@@ -312,8 +335,7 @@ function renderReady(
       return;
     }
 
-    generateLinuxBtn.disabled = true;
-    if (generatingLinuxEl) generatingLinuxEl.hidden = false;
+    setBuilding(true, generatingLinuxEl);
 
     try {
       const exportResult = await invoke<ExportResult>("generate_server_package", {
@@ -332,21 +354,14 @@ function renderReady(
       if (savedPath && successLinuxEl) successLinuxEl.hidden = false;
       if (savedPath) {
         toast("Linux server package saved", "success");
-        showRunSecretBanner(content, exportResult.run_secret_plaintext);
+        showRunSecretBanner(content, exportResult.run_secret_plaintext, fileNameOf(savedPath));
       }
     } catch (err) {
       toast(`Export failed: ${String(err)}`, "error");
     } finally {
-      generateLinuxBtn.disabled = false;
-      if (generatingLinuxEl) generatingLinuxEl.hidden = true;
+      setBuilding(false, generatingLinuxEl);
     }
   });
-
-  // Docker generate
-  const generateDockerBtn  = content.querySelector<HTMLButtonElement>("#esp-generate-docker-btn");
-  const generatingDockerEl = content.querySelector<HTMLElement>("#esp-generating-docker");
-  const successDockerEl    = content.querySelector<HTMLElement>("#esp-success-docker");
-  const portDockerEl       = content.querySelector<HTMLInputElement>("#esp-port-docker");
 
   generateDockerBtn?.addEventListener("click", async () => {
     const port = parseInt(portDockerEl?.value ?? "7700", 10);
@@ -355,8 +370,7 @@ function renderReady(
       return;
     }
 
-    generateDockerBtn.disabled = true;
-    if (generatingDockerEl) generatingDockerEl.hidden = false;
+    setBuilding(true, generatingDockerEl);
 
     try {
       const exportResult = await invoke<ExportResult>("generate_docker_package", {
@@ -375,29 +389,31 @@ function renderReady(
       if (savedPath && successDockerEl) successDockerEl.hidden = false;
       if (savedPath) {
         toast("Docker package saved", "success");
-        showRunSecretBanner(content, exportResult.run_secret_plaintext);
+        showRunSecretBanner(content, exportResult.run_secret_plaintext, fileNameOf(savedPath));
       }
     } catch (err) {
       toast(`Export failed: ${String(err)}`, "error");
     } finally {
-      generateDockerBtn.disabled = false;
-      if (generatingDockerEl) generatingDockerEl.hidden = true;
+      setBuilding(false, generatingDockerEl);
     }
   });
 }
 
+function fileNameOf(path: string): string {
+  return path.split(/[\\/]/).pop() || path;
+}
+
 /// Renders a one-time run-secret banner inside the export panel.
 /// The raw secret is never stored on disk — this is the only opportunity
-/// to record it. The banner includes a copy button and a clear warning.
-function showRunSecretBanner(container: Element | null, secret: string): void {
+/// to record it. Each export has its own secret, so every banner stays until
+/// the panel closes. The banner includes a copy button and a clear warning.
+function showRunSecretBanner(container: Element | null, secret: string, fileName: string): void {
   if (!container) return;
-  // Remove any existing banner from a prior export in this panel session.
-  container.querySelector(".esp-run-secret-banner")?.remove();
 
   const banner = document.createElement("div");
   banner.className = "esp-run-secret-banner";
   banner.innerHTML = `
-    <div class="esp-run-secret-title">⚠ Save your run secret — shown once</div>
+    <div class="esp-run-secret-title">⚠ Save the run secret for ${escapeHtml(fileName)} — shown once</div>
     <div class="esp-run-secret-desc">
       This secret authenticates <code>POST /api/run</code> and <code>GET /api/logs</code>.
       It is <strong>not stored in the zip</strong> — only its hash is. Copy it now.
@@ -413,4 +429,5 @@ function showRunSecretBanner(container: Element | null, secret: string): void {
   });
 
   container.appendChild(banner);
+  banner.scrollIntoView?.({ block: "nearest" });
 }

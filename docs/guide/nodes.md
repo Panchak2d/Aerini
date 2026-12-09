@@ -158,8 +158,8 @@ Run SQL against SQLite, PostgreSQL, or MySQL, or key-value operations against Re
 | Field | Label | Notes |
 |---|---|---|
 | `db_type` | Db Type | `sqlite`, `postgres`, `mysql`, or `redis`. Default `sqlite`. Any other value fails with `INVALID_CONFIG`. |
-| `db_path` | Database Path | SQLite only. Absolute path ending in `.db`, `.sqlite`, or `.sqlite3`. |
-| `connection_url` | Connection URL | Postgres/MySQL/Redis, e.g. `postgres://user@host/db`. A password written in the URL still works, but Password keeps it out of the workflow file. |
+| `db_path` | Database Path | SQLite only. Absolute path ending in `.db`, `.sqlite`, or `.sqlite3`. A missing file is created, and any file the app can write is switched to WAL mode when opened, so this node can open any SQLite file your user account can reach (a browser profile's database, for example). The only limit is the file sandbox folder a host sets, if any. |
+| `connection_url` | Connection URL | Postgres/MySQL/Redis, e.g. `postgres://user@host/db`. A password written in the URL still works, but Password keeps it out of the workflow file. A Postgres URL with no password sends none: the `PGPASSWORD` environment variable and `~/.pgpass` are not read, so a server that asks for a password rejects the connection until you set Password. |
 | `password` | Password | Postgres/MySQL/Redis. Select a saved credential; it replaces any password in Connection URL. |
 | `query` | Query | SQL query, using `?` for parameters. Not used for Redis. On Postgres every `?` outside a string, quoted name, comment or `$$` block is a parameter, so write the JSON key operators `?`, `?\|` and `?&` as `jsonb_exists()`, `jsonb_exists_any()` and `jsonb_exists_all()`. |
 | `params` | Params | JSON array of values for the query's `?` placeholders, e.g. `[42, "Alice"]`. Text that is not a JSON array fails with `INVALID_PARAMS`; blank means none. |

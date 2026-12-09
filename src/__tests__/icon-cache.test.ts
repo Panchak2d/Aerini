@@ -156,4 +156,63 @@ describe("icon loading on demand", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(resolved).toBe(true);
   });
+
+  it("a_failed_decode_is_retried_after_the_delay_not_on_the_next_draw", async () => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    let calls = 0;
+    vi.stubGlobal("createImageBitmap", vi.fn(async () => {
+      calls++;
+      if (calls === 1) throw new DOMException("decode failed", "InvalidStateError");
+      return { svg: "ok" } as unknown as ImageBitmap;
+    }));
+    const { icons } = await fresh();
+    expect(icons.getIconBitmap("webhook", "#4d9eff")).toBeNull();
+    await flush();
+    expect(icons.getIconBitmap("webhook", "#4d9eff")).toBeNull();
+    await flush();
+    expect(calls).toBe(1);
+    vi.advanceTimersByTime(icons.ICON_RETRY_DELAY_MS);
+    icons.getIconBitmap("webhook", "#4d9eff");
+    await flush();
+    expect(icons.getIconBitmap("webhook", "#4d9eff")).not.toBeNull();
+  });
+
+  it("an_icon_that_keeps_failing_is_given_up_after_three_attempts", async () => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    const decode = vi.fn(async () => { throw new DOMException("decode failed", "InvalidStateError"); });
+    vi.stubGlobal("createImageBitmap", decode);
+    const { icons } = await fresh();
+    for (let i = 0; i < 6; i++) {
+      icons.getIconBitmap("webhook", "#4d9eff");
+      await flush();
+      vi.advanceTimersByTime(icons.ICON_RETRY_DELAY_MS);
+    }
+    expect(decode).toHaveBeenCalledTimes(3);
+  });
+
+  it("a_change_of_pixel_ratio_drops_old_bitmaps_and_discards_loads_still_in_flight", async () => {
+    stubDecoder(1);
+    const { icons } = await fresh();
+    icons.getIconBitmap("webhook", "#4d9eff");
+    await flush();
+    expect((icons.getIconBitmap("webhook", "#4d9eff") as unknown as { svg: string }).svg).toContain('width="16"');
+
+    let finishStale!: (b: ImageBitmap) => void;
+    const stale = { svg: "stale", close: vi.fn() } as unknown as ImageBitmap;
+    const decode = vi.fn()
+      .mockImplementationOnce(() => new Promise<ImageBitmap>((r) => { finishStale = r; }))
+      .mockImplementation(async (img: { svg: string }) => ({ svg: img.svg }) as unknown as ImageBitmap);
+    vi.stubGlobal("createImageBitmap", decode);
+    icons.getIconBitmap("schedule", "#4d9eff");
+    await flush();
+    Object.defineProperty(window, "devicePixelRatio", { value: 2, configurable: true });
+    expect(icons.getIconBitmap("webhook", "#4d9eff")).toBeNull();
+    finishStale(stale);
+    await flush();
+    expect((stale as unknown as { close: ReturnType<typeof vi.fn> }).close).toHaveBeenCalled();
+    expect((icons.getIconBitmap("webhook", "#4d9eff") as unknown as { svg: string }).svg).toContain('width="32"');
+    icons.getIconBitmap("schedule", "#4d9eff");
+    await flush();
+    expect((icons.getIconBitmap("schedule", "#4d9eff") as unknown as { svg: string }).svg).toContain('width="32"');
+  });
 });

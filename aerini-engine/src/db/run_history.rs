@@ -1,6 +1,6 @@
 //! Run history persistence methods for [`super::WorkflowDb`].
 
-use super::{WorkflowDb, RunRecord, RunSummary, row_to_run};
+use super::{collect_readable, WorkflowDb, RunRecord, RunSummary, row_to_run};
 use serde_json::{json, Value};
 
 /// Key of the marker object that stands in for `body.attachments` when it is
@@ -188,7 +188,7 @@ pub(super) fn bound_result_json(raw: String, cap: usize) -> String {
 
 impl WorkflowDb {
     pub fn save_run(&self, record: &RunRecord) -> Result<(), String> {
-        let conn = self.pool.get().map_err(|e| e.to_string())?;
+        let mut conn = self.pool.get().map_err(|e| e.to_string())?;
         let compacted = compact_result_json(&record.result_json);
         let oversized = compacted.len() > MAX_STORED_RESULT_BYTES;
         let result_json = bound_result_json(compacted, MAX_STORED_RESULT_BYTES);
@@ -199,7 +199,8 @@ impl WorkflowDb {
                 "run result exceeds the history size limit; large node outputs were not kept"
             );
         }
-        conn.execute(
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
             "INSERT OR REPLACE INTO run_history
              (id, workflow_id, workflow_name, ran_at, success, duration_ms, result_json, status)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -218,22 +219,31 @@ impl WorkflowDb {
         // Trim to history_limit only when over the limit (> not >=).
         // Using >= would fire on every insert at steady state (count == limit after insert)
         // causing a wasted DELETE + subquery on each run.
-        let count: i64 = conn.query_row(
+        let count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM run_history WHERE workflow_id = ?1",
             rusqlite::params![record.workflow_id],
             |row| row.get(0),
         ).unwrap_or(0);
         if count > self.history_limit {
-            conn.execute(
-                "DELETE FROM run_history WHERE workflow_id = ?1
-                 AND id NOT IN (
-                     SELECT id FROM run_history WHERE workflow_id = ?1
-                     ORDER BY ran_at DESC LIMIT ?2
-                 )",
+            let kept = "SELECT id FROM run_history WHERE workflow_id = ?1
+                        ORDER BY ran_at DESC LIMIT ?2";
+            tx.execute(
+                &format!(
+                    "DELETE FROM performance_reports WHERE id IN (
+                         SELECT id FROM run_history WHERE workflow_id = ?1
+                         AND id NOT IN ({kept})
+                     )"
+                ),
+                rusqlite::params![record.workflow_id, self.history_limit],
+            ).map_err(|e| e.to_string())?;
+            tx.execute(
+                &format!(
+                    "DELETE FROM run_history WHERE workflow_id = ?1 AND id NOT IN ({kept})"
+                ),
                 rusqlite::params![record.workflow_id, self.history_limit],
             ).map_err(|e| e.to_string())?;
         }
-        Ok(())
+        tx.commit().map_err(|e| e.to_string())
     }
 
     /// Writes a placeholder "running" record before execution begins, so a
@@ -251,6 +261,10 @@ impl WorkflowDb {
         Ok(())
     }
 
+    /// `filter` is `"success"`, `"failed"` or anything else for every run.
+    /// `"failed"` lists finished runs that failed; runs still in progress and
+    /// runs cut short by a restart (`interrupted`) have no outcome and are
+    /// left out of both filters.
     pub fn list_runs(
         &self,
         workflow_id: &str,
@@ -261,49 +275,32 @@ impl WorkflowDb {
         let limit  = limit.clamp(1, 1000);
         let offset = offset.max(0);
         let conn = self.pool.get().map_err(|e| e.to_string())?;
-        let success_filter = match filter {
-            "success" => Some(1i64),
-            "failed"  => Some(0i64),
-            _         => None,
+        let outcome_clause = match filter {
+            "success" => "AND success = 1",
+            "failed"  => "AND success = 0 AND status NOT IN ('running', 'interrupted')",
+            _         => "",
         };
-        if let Some(sf) = success_filter {
-            let mut stmt = conn.prepare(
-                "SELECT id, workflow_id, workflow_name, ran_at, success, duration_ms, result_json, status
-                 FROM run_history WHERE workflow_id = ?1 AND success = ?2
-                 ORDER BY ran_at DESC LIMIT ?3 OFFSET ?4"
-            ).map_err(|e| e.to_string())?;
-            let mut used = 0;
-            let rows = stmt.query_map(rusqlite::params![workflow_id, sf, limit, offset], |row| {
-                row_to_run(row).map(|run| within_listing_budget(&mut used, MAX_LISTED_RESULT_BYTES, run))
-            })
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string());
-            rows
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, workflow_id, workflow_name, ran_at, success, duration_ms, result_json, status
-                 FROM run_history WHERE workflow_id = ?1
-                 ORDER BY ran_at DESC LIMIT ?2 OFFSET ?3"
-            ).map_err(|e| e.to_string())?;
-            let mut used = 0;
-            let rows = stmt.query_map(rusqlite::params![workflow_id, limit, offset], |row| {
-                row_to_run(row).map(|run| within_listing_budget(&mut used, MAX_LISTED_RESULT_BYTES, run))
-            })
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string());
-            rows
-        }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, workflow_id, workflow_name, ran_at, success, duration_ms, result_json, status
+             FROM run_history WHERE workflow_id = ?1 {outcome_clause}
+             ORDER BY ran_at DESC LIMIT ?2 OFFSET ?3"
+        )).map_err(|e| e.to_string())?;
+        let mut used = 0;
+        let rows = stmt.query_map(rusqlite::params![workflow_id, limit, offset], |row| {
+            row_to_run(row).map(|run| within_listing_budget(&mut used, MAX_LISTED_RESULT_BYTES, run))
+        }).map_err(|e| e.to_string())?;
+        collect_readable(rows, "run")
     }
 
-    /// Newest-first start time, outcome and duration of a workflow's runs,
-    /// without the stored result documents.
+    /// Newest-first start time, outcome and duration of a workflow's finished
+    /// runs, without the stored result documents. Runs still in progress or
+    /// interrupted by a restart have no outcome and are not listed.
     pub fn recent_run_summaries(&self, workflow_id: &str, limit: i64) -> Result<Vec<RunSummary>, String> {
         let conn = self.pool.get().map_err(|e| e.to_string())?;
         let mut stmt = conn.prepare(
             "SELECT ran_at, success, duration_ms
              FROM run_history WHERE workflow_id = ?1
+             AND status NOT IN ('running', 'interrupted')
              ORDER BY ran_at DESC LIMIT ?2"
         ).map_err(|e| e.to_string())?;
         let rows = stmt.query_map(rusqlite::params![workflow_id, limit.clamp(1, 1000)], |row| {
@@ -312,10 +309,8 @@ impl WorkflowDb {
                 success:     row.get::<_, i64>(1)? != 0,
                 duration_ms: row.get(2)?,
             })
-        }).map_err(|e| e.to_string())?
-          .collect::<Result<Vec<_>, _>>()
-          .map_err(|e| e.to_string());
-        rows
+        }).map_err(|e| e.to_string())?;
+        collect_readable(rows, "run")
     }
 
     pub fn get_run(&self, id: &str) -> Result<Option<RunRecord>, String> {
@@ -334,16 +329,25 @@ impl WorkflowDb {
     }
 
     pub fn delete_run(&self, id: &str) -> Result<(), String> {
-        let conn = self.pool.get().map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM run_history WHERE id = ?1", rusqlite::params![id])
+        let mut conn = self.pool.get().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM performance_reports WHERE id = ?1", rusqlite::params![id])
             .map_err(|e| e.to_string())?;
-        Ok(())
+        tx.execute("DELETE FROM run_history WHERE id = ?1", rusqlite::params![id])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
     }
 
     pub fn clear_runs(&self, workflow_id: &str) -> Result<(), String> {
-        let conn = self.pool.get().map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM run_history WHERE workflow_id = ?1", rusqlite::params![workflow_id])
+        let mut conn = self.pool.get().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM performance_reports
+             WHERE id IN (SELECT id FROM run_history WHERE workflow_id = ?1)",
+            rusqlite::params![workflow_id],
+        ).map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM run_history WHERE workflow_id = ?1", rusqlite::params![workflow_id])
             .map_err(|e| e.to_string())?;
-        Ok(())
+        tx.commit().map_err(|e| e.to_string())
     }
 }

@@ -6,9 +6,12 @@ import { getUpstreamNodes, getRunOutput, listPaths } from "./data-sources";
 // Shows a dropdown of output paths from the nodes upstream of the node being edited.
 
 let _interpCanvas: Canvas | null = null;
+let _listening = false;
 
 export function initInterpolationAutocomplete(canvas: Canvas): void {
   _interpCanvas = canvas;
+  if (_listening) return;
+  _listening = true;
 
   document.addEventListener("input", (e) => {
     const el = e.target as HTMLElement;
@@ -17,10 +20,18 @@ export function initInterpolationAutocomplete(canvas: Canvas): void {
     handleInterpolationInput(el);
   });
 
+  window.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    const dropdown = document.getElementById("interp-dropdown");
+    if (!dropdown || dropdown.classList.contains("hidden")) return;
+    dropdown.classList.add("hidden");
+    if ((e.target as Element | null)?.closest?.(".node-popover")) e.stopPropagation();
+  }, true);
+
   document.addEventListener("keydown", (e) => {
     const dropdown = document.getElementById("interp-dropdown");
     if (!dropdown || dropdown.classList.contains("hidden")) return;
-    if (e.key === "Escape") { dropdown.classList.add("hidden"); return; }
+    if (e.isComposing) return;
     const items  = dropdown.querySelectorAll<HTMLElement>(".interp-item");
     const active = dropdown.querySelector<HTMLElement>(".interp-item.active");
     const idx    = active ? [...items].indexOf(active) : -1;
@@ -32,9 +43,9 @@ export function initInterpolationAutocomplete(canvas: Canvas): void {
         next.classList.add("active");
         next.scrollIntoView?.({ block: "nearest" });
       }
-    } else if (e.key === "Enter" || e.key === "Tab") {
+    } else if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey) {
       e.preventDefault();
-      (active ?? items[0])?.click();
+      (active ?? items[0])?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
     }
   });
 
@@ -61,7 +72,10 @@ function handleInterpolationInput(el: HTMLInputElement | HTMLTextAreaElement): v
 
   showInterpolationDropdown(el, matches, (chosen) => {
     const after    = val.slice(cursor);
-    const newVal   = val.slice(0, triggerIdx) + "{{" + chosen + "}}" + after;
+    const close    = after.indexOf("}}");
+    const reopen   = after.indexOf("{{");
+    const tail     = close !== -1 && (reopen === -1 || close < reopen) ? after.slice(close + 2) : after;
+    const newVal   = val.slice(0, triggerIdx) + "{{" + chosen + "}}" + tail;
     el.value = newVal;
     el.dispatchEvent(new Event("input", { bubbles: true }));
     const newCursor = triggerIdx + 2 + chosen.length + 2;
@@ -106,7 +120,7 @@ function showInterpolationDropdown(
     const item   = document.createElement("div");
     item.className = "interp-item";
     item.innerHTML = `<span class="interp-path" title="${escHtml(p)}">${escHtml(p)}</span>`;
-    item.addEventListener("mousedown", (e) => { e.preventDefault(); onSelect(p); });
+    item.addEventListener("mousedown", (e) => { e.preventDefault(); if (e.button === 0) onSelect(p); });
     dd.appendChild(item);
   }
   dd.classList.remove("hidden");

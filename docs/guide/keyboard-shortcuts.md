@@ -56,8 +56,8 @@ Every shortcut below appears in the app itself: click **Shortcuts** in the toolb
 | Action | Shortcut |
 |---|---|
 | Open a node's config panel | Double-click the node |
-| Close the config panel | `Esc` |
-| Insert node data into any field | `{{` |
+| Close the config panel (an open data list closes first; press again for the panel) | `Esc` |
+| Insert node data into any field (`Enter` or `Tab` picks the highlighted path) | `{{` |
 
 On macOS, `Ctrl` in the table above is `Cmd`; both work everywhere Aerini checks for one.
 

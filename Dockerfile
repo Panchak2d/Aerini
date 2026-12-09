@@ -12,6 +12,8 @@ RUN rustup target add x86_64-unknown-linux-musl
 # Node.js for the Code node's server-side sandbox. Version is read from the
 # repo-root NODE_VERSION file below, shared with scripts/fetch-node-binaries.sh
 # (desktop) so both fetch from one source instead of two separate pins.
+# The archive's SHA-256 is pinned in that same file and checked here; no
+# checksum file is downloaded from the archive's own origin.
 # Official nodejs.org Linux builds are glibc/libstdc++ dynamically linked, not
 # static — this is why the runtime stage below is cc-debian13, not static-debian13.
 # The official build embeds a full native debug symbol table; strip removes it
@@ -25,17 +27,20 @@ RUN NODE_VERSION="$(head -n1 NODE_VERSION | tr -d '\r')" && \
       echo "ERROR: NODE_VERSION file must have a bare semver as its first line, got: '$NODE_VERSION'" >&2; \
       exit 1; \
     fi && \
-    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" -o /tmp/node-shasums.txt && \
-    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" -o /tmp/node.tar.xz && \
-    NODE_EXPECTED_SHA256="$(awk -v f="node-v${NODE_VERSION}-linux-x64.tar.xz" '$2==f {print $1; exit}' /tmp/node-shasums.txt)" && \
-    [ -n "$NODE_EXPECTED_SHA256" ] && \
+    NODE_ARCHIVE="node-v${NODE_VERSION}-linux-x64.tar.xz" && \
+    NODE_EXPECTED_SHA256="$(awk -v f="$NODE_ARCHIVE" '{sub(/\r$/, "")} length($1)==64 && $1 ~ /^[0-9a-f]+$/ && $2==f {print $1; exit}' NODE_VERSION)" && \
+    if [ -z "$NODE_EXPECTED_SHA256" ]; then \
+      echo "ERROR: NODE_VERSION has no pinned SHA-256 line for ${NODE_ARCHIVE}; add it from the release's SHASUMS256.txt" >&2; \
+      exit 1; \
+    fi && \
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 "https://nodejs.org/dist/v${NODE_VERSION}/${NODE_ARCHIVE}" -o /tmp/node.tar.xz && \
     echo "${NODE_EXPECTED_SHA256}  /tmp/node.tar.xz" | sha256sum -c - && \
     tar -xJf /tmp/node.tar.xz -C /tmp && \
     cp "/tmp/node-v${NODE_VERSION}-linux-x64/bin/node" /app/node-bundled && \
     chmod +x /app/node-bundled && \
     strip /app/node-bundled && \
     [ "$(/app/node-bundled --version)" = "v${NODE_VERSION}" ] && \
-    rm -rf /tmp/node.tar.xz /tmp/node-shasums.txt "/tmp/node-v${NODE_VERSION}-linux-x64"
+    rm -rf /tmp/node.tar.xz "/tmp/node-v${NODE_VERSION}-linux-x64"
 
 COPY Cargo.toml Cargo.lock ./
 COPY aerini-engine ./aerini-engine
