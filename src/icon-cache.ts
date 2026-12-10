@@ -93,7 +93,14 @@ function buildSvg(typeId: string, inner: string, color: string, size: number): s
 
 const _bitmapCache = new Map<string, ImageBitmap>();
 const _loads = new Map<string, Promise<void>>();
+const _failures = new Map<string, { attempts: number; at: number }>();
 let _scale = 1;
+let _deviceScale = 0;
+let _deviceEpoch = 0;
+
+/** A failed decode is tried again no sooner than this, and at most ICON_MAX_ATTEMPTS times in all. */
+export const ICON_RETRY_DELAY_MS = 2000;
+const ICON_MAX_ATTEMPTS = 3;
 
 export type IconTier = 1 | 2 | 4;
 
@@ -107,6 +114,31 @@ export function setIconScale(zoom: number): void {
   _scale = zoom;
 }
 
+// Bitmaps are rasterised at the pixel ratio of the moment, so a change of display
+// (or browser zoom) drops them all; loads still in flight for the old ratio are
+// discarded when they land.
+function pixelRatio(): number {
+  return (typeof window === "undefined" ? 1 : window.devicePixelRatio) || 1;
+}
+
+function syncDeviceScale(): void {
+  const dpr = pixelRatio();
+  if (dpr === _deviceScale) return;
+  const first = _deviceScale === 0;
+  _deviceScale = dpr;
+  if (first) return;
+  _deviceEpoch++;
+  for (const bitmap of _bitmapCache.values()) bitmap.close?.();
+  _bitmapCache.clear();
+  _loads.clear();
+  _failures.clear();
+}
+
+function mayRetry(key: string): boolean {
+  const failed = _failures.get(key);
+  return !failed || (failed.attempts < ICON_MAX_ATTEMPTS && performance.now() - failed.at >= ICON_RETRY_DELAY_MS);
+}
+
 function cacheKey(typeId: string, color: string, tier: IconTier): string {
   return tier === 1 ? `${typeId}:${color}` : `${typeId}:${color}@${tier}`;
 }
@@ -117,6 +149,7 @@ function cacheKey(typeId: string, color: string, tier: IconTier): string {
  * sharper raster is still loading the base one is returned.
  */
 export function getIconBitmap(typeId: string, color: string, scale: number = _scale): ImageBitmap | null {
+  syncDeviceScale();
   const tier = iconTier(scale);
   if (tier > 1) {
     const sharp = _bitmapCache.get(cacheKey(typeId, color, tier));
@@ -140,20 +173,34 @@ async function decodeSvg(svg: string): Promise<ImageBitmap> {
 }
 
 function loadBitmap(typeId: string, color: string, tier: IconTier): Promise<void> {
+  syncDeviceScale();
   const key = cacheKey(typeId, color, tier);
   const existing = _loads.get(key);
   if (existing) return existing;
   const inner = NODE_SVG_INNER[typeId];
-  if (!inner) return Promise.resolve();
-  const load = (async () => {
+  if (!inner || !mayRetry(key)) return Promise.resolve();
+  const epoch = _deviceEpoch;
+  const load = (async (): Promise<boolean> => {
     try {
-      const size = Math.round((window.devicePixelRatio || 1) * 16 * tier);
-      _bitmapCache.set(key, await decodeSvg(buildSvg(typeId, inner, color, size)));
+      const size = Math.round(pixelRatio() * 16 * tier);
+      const bitmap = await decodeSvg(buildSvg(typeId, inner, color, size));
+      if (epoch !== _deviceEpoch) {
+        bitmap.close?.();
+        return true;
+      }
+      _bitmapCache.set(key, bitmap);
+      _failures.delete(key);
       markDirty();
+      return true;
     } catch {
-      // The canvas keeps drawing the accent letter for this icon.
+      // The canvas keeps drawing the accent letter for this icon until a retry lands.
+      return false;
     }
-  })();
+  })().then((ok) => {
+    if (ok || epoch !== _deviceEpoch) return;
+    _failures.set(key, { attempts: (_failures.get(key)?.attempts ?? 0) + 1, at: performance.now() });
+    _loads.delete(key);
+  });
   _loads.set(key, load);
   return load;
 }

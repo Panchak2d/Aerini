@@ -1,7 +1,7 @@
 //! Workflow CRUD, versions, variables, and settings methods for [`super::WorkflowDb`].
 
 use uuid::Uuid;
-use super::{WorkflowDb, WorkflowSummary, VersionRow, SaveOutcome};
+use super::{collect_readable, WorkflowDb, WorkflowSummary, VersionRow, SaveOutcome};
 use crate::model::Workflow;
 
 impl WorkflowDb {
@@ -146,7 +146,7 @@ impl WorkflowDb {
                 collection_id: row.get(4)?,
             })
         }).map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        collect_readable(rows, "workflow")
     }
 
     /// Returns only workflow IDs — cheaper than `list()` for containment checks.
@@ -184,22 +184,32 @@ impl WorkflowDb {
                 })
             },
         ).map_err(|e| e.to_string())?;
-        let items = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        let items = collect_readable(rows, "workflow")?;
         Ok((items, total))
     }
 
     /// Deletes a workflow and ALL associated data atomically.
     ///
-    /// Covers: workflow_variables, run_history, scheduled_jobs, and the workflows row.
+    /// Covers: workflow_variables, run_history, performance_reports, chat_sessions
+    /// (their messages go with them), scheduled_jobs, and the workflows row.
     /// workflow_versions are handled by the FK ON DELETE CASCADE on the workflows row.
+    ///
+    /// A run still in flight when this commits can write its history row again
+    /// afterwards; history is kept for runs of workflows that were never saved,
+    /// so the write cannot be refused here.
     pub fn delete(&self, id: &str) -> Result<(), String> {
         let mut conn = self.pool.get().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         // workflow_variables: no FK cascade — must delete explicitly.
         tx.execute("DELETE FROM workflow_variables WHERE workflow_id = ?1", rusqlite::params![id])
             .map_err(|e| e.to_string())?;
-        // run_history and scheduled_jobs: no FK cascade — must delete explicitly.
+        // run_history, performance_reports and scheduled_jobs: no FK — must delete explicitly.
         tx.execute("DELETE FROM run_history WHERE workflow_id = ?1", rusqlite::params![id])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM performance_reports WHERE workflow_id = ?1", rusqlite::params![id])
+            .map_err(|e| e.to_string())?;
+        // chat_messages cascade from chat_sessions.
+        tx.execute("DELETE FROM chat_sessions WHERE workflow_id = ?1", rusqlite::params![id])
             .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM scheduled_jobs WHERE workflow_id = ?1", rusqlite::params![id])
             .map_err(|e| e.to_string())?;
@@ -228,12 +238,7 @@ impl WorkflowDb {
     /// Prefer `delete()` when removing a workflow entirely. Use this only when
     /// clearing history while keeping the workflow itself.
     pub fn delete_runs_for_workflow(&self, workflow_id: &str) -> Result<(), String> {
-        let conn = self.pool.get().map_err(|e| e.to_string())?;
-        conn.execute(
-            "DELETE FROM run_history WHERE workflow_id = ?1",
-            rusqlite::params![workflow_id],
-        ).map_err(|e| e.to_string())?;
-        Ok(())
+        self.clear_runs(workflow_id)
     }
 
     pub fn get_variable(&self, workflow_id: &str, name: &str) -> Result<Option<serde_json::Value>, String> {

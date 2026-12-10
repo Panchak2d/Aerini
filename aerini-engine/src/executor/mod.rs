@@ -162,6 +162,52 @@ pub const REPLAY_NODE_OUTPUT_KEY: &str = "__aerini_replay_node_output";
 /// no recorded output, a Loop node, or a node inside a loop body.
 pub const PRESET_NODE_OUTPUTS_KEY: &str = "__aerini_preset_node_outputs";
 
+/// Wraps a run's event sink and remembers which nodes last reported "running",
+/// so a run cut short by the workflow timeout can close them out.
+struct RunningNodeTracker {
+    inner:   Arc<dyn EventSink>,
+    running: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
+impl RunningNodeTracker {
+    fn new(inner: Arc<dyn EventSink>) -> Self {
+        Self { inner, running: std::sync::Mutex::new(std::collections::BTreeSet::new()) }
+    }
+
+    /// Reports every node still running as "error", straight to the wrapped sink.
+    fn report_timed_out(&self, workflow_id: &str) {
+        let nodes = std::mem::take(
+            &mut *self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for node_id in nodes {
+            self.inner.emit("node-status", serde_json::json!({
+                "workflow_id": workflow_id,
+                "node_id":     node_id,
+                "status":      "error",
+            }));
+        }
+    }
+}
+
+impl EventSink for RunningNodeTracker {
+    fn emit(&self, event: &str, payload: Value) {
+        if event == "node-status" {
+            if let (Some(node_id), Some(status)) = (
+                payload.get("node_id").and_then(Value::as_str),
+                payload.get("status").and_then(Value::as_str),
+            ) {
+                let mut running = self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if status == "running" {
+                    running.insert(node_id.to_string());
+                } else {
+                    running.remove(node_id);
+                }
+            }
+        }
+        self.inner.emit(event, payload);
+    }
+}
+
 impl WorkflowExecutor {
     /// Create an executor with the minimum required components.
     ///
@@ -495,7 +541,8 @@ impl WorkflowExecutor {
     /// runs and are accessible in any node config field via `{{$vars.key}}` expressions.
     ///
     /// Returns `Err(EngineError::WorkflowTimeout)` if the workflow exceeds its configured
-    /// maximum duration. Graph errors (cycles, unknown node references) and unregistered
+    /// maximum duration; nodes still running at that moment are reported through the
+    /// event sink with the `node-status` "error". Graph errors (cycles, unknown node references) and unregistered
     /// node types also return `Err`. Individual node failures are recorded in the result
     /// and do not cause an `Err` return unless the workflow has no recovery path.
     pub async fn run(
@@ -538,6 +585,17 @@ impl WorkflowExecutor {
         // gets a frozen report (mapped to `Failed` below) instead of
         // silently skipping perf tracking on that path.
         let perf_workflow_id = workflow.id.clone();
+        let tracker = limit_secs
+            .and(self.config.event_sink.clone())
+            .map(|sink| Arc::new(RunningNodeTracker::new(sink)));
+        let tracked_executor;
+        let executor: &Self = match &tracker {
+            Some(t) => {
+                tracked_executor = self.clone().with_event_sink(t.clone());
+                &tracked_executor
+            }
+            None => self,
+        };
         crate::perf_monitor::monitor_run(
             perf_workflow_id,
             async move {
@@ -545,16 +603,21 @@ impl WorkflowExecutor {
                     let wf_id = workflow.id.clone();
                     match tokio::time::timeout(
                         std::time::Duration::from_secs(secs),
-                        crate::mem_tracking::run_tracked(mem_meta, self.run_inner(workflow, initial_variables)),
+                        crate::mem_tracking::run_tracked(mem_meta, executor.run_inner(workflow, initial_variables)),
                     ).await {
                         Ok(result) => result,
-                        Err(_elapsed) => Err(EngineError::WorkflowTimeout {
-                            workflow_id: wf_id,
-                            limit_secs: secs,
-                        }),
+                        Err(_elapsed) => {
+                            if let Some(t) = &tracker {
+                                t.report_timed_out(&wf_id);
+                            }
+                            Err(EngineError::WorkflowTimeout {
+                                workflow_id: wf_id,
+                                limit_secs: secs,
+                            })
+                        }
                     }
                 } else {
-                    crate::mem_tracking::run_tracked(mem_meta, self.run_inner(workflow, initial_variables)).await
+                    crate::mem_tracking::run_tracked(mem_meta, executor.run_inner(workflow, initial_variables)).await
                 }
             },
             |r: &Result<WorkflowResult, EngineError>| match r {
@@ -569,7 +632,9 @@ impl WorkflowExecutor {
     }
 
     fn taken_port_of_value(val: &Value) -> String {
-        if let Some(branch) = val.get("branch").and_then(|b| b.as_str()) {
+        // `on_error` is taken only by a failed node. Output data naming it would
+        // skip every `output` successor of a node that succeeded.
+        if let Some(branch) = val.get("branch").and_then(|b| b.as_str()).filter(|b| *b != "on_error") {
             return branch.to_string();
         }
         if let Some(done) = val.get("done").and_then(|d| d.as_bool()) {
@@ -959,7 +1024,10 @@ impl WorkflowExecutor {
         // interrupted directly instead of only being checked between nodes.
         if max_attempts == 1 {
             if let Some(ref token) = self.config.cancel_token {
+                // biased: a node that has just finished keeps its output even when
+                // cancel fires in the same poll, so its side effects are not discarded.
                 return tokio::select! {
+                    biased;
                     output = crate::mem_tracking::run_tracked(mem_meta, node.execute(input)) => (output, 1),
                     _ = token.cancelled() => (NodeOutput::failure(NodeError::unrecoverable(
                         CANCEL_ERROR_CODE, "Run cancelled by user",
@@ -1002,6 +1070,7 @@ impl WorkflowExecutor {
             // interruptible the same way as the fast path above.
             let output = if let Some(ref token) = self.config.cancel_token {
                 tokio::select! {
+                    biased;
                     output = crate::mem_tracking::run_tracked(
                         mem_meta.clone(), node.execute(input.clone()),
                     ) => output,
@@ -1534,6 +1603,68 @@ mod tests {
         ));
     }
 
+    struct RecordingSink(std::sync::Mutex<Vec<(String, String)>>);
+    impl EventSink for RecordingSink {
+        fn emit(&self, event: &str, payload: serde_json::Value) {
+            if event == "node-status" {
+                let node = payload["node_id"].as_str().unwrap_or_default().to_string();
+                let status = payload["status"].as_str().unwrap_or_default().to_string();
+                self.0.lock().unwrap().push((node, status));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_timeout_reports_in_flight_nodes_as_error() {
+        tokio::time::pause();
+
+        let mut registry = NodeRegistry::new();
+        registry.register(Arc::new(SlowNode));
+        let sink = Arc::new(RecordingSink(std::sync::Mutex::new(Vec::new())));
+        let executor = Arc::new(
+            WorkflowExecutor::new(Arc::new(registry), Arc::new(NoopCredentials))
+                .with_event_sink(sink.clone()),
+        );
+
+        let workflow = single_node_workflow("slow_test", Some(10));
+        let exec = Arc::clone(&executor);
+        let handle = tokio::spawn(async move { exec.run(Arc::new(workflow), HashMap::new()).await });
+
+        tokio::time::advance(std::time::Duration::from_secs(11)).await;
+        tokio::task::yield_now().await;
+
+        assert!(matches!(handle.await.unwrap(), Err(EngineError::WorkflowTimeout { .. })));
+        let events = sink.0.lock().unwrap().clone();
+        assert_eq!(events.first(), Some(&("n1".to_string(), "running".to_string())));
+        assert_eq!(events.last(), Some(&("n1".to_string(), "error".to_string())));
+    }
+
+    #[tokio::test]
+    async fn finished_node_keeps_its_output_when_cancel_is_already_set() {
+        let token = CancellationToken::new();
+        let mut registry = NodeRegistry::new();
+        registry.register(Arc::new(InstantNode));
+        let registry = Arc::new(registry);
+        let executor = WorkflowExecutor::new(Arc::clone(&registry), Arc::new(NoopCredentials))
+            .with_cancel_token(token.clone());
+
+        let workflow = single_node_workflow("instant_test", None);
+        let state = crate::context::new_shared_state(workflow.id.clone(), HashMap::new());
+        let input = executor
+            .build_input(&workflow, &workflow.nodes[0], &state, None)
+            .await
+            .expect("build_input must succeed");
+        token.cancel();
+
+        let node = registry.get("instant_test").expect("instant_test is registered");
+        let (output, attempts) = executor
+            .execute_with_retry(node, input, &workflow.nodes[0], &state)
+            .await;
+
+        assert!(output.success, "a node that finished must not be replaced by the cancel error");
+        assert_eq!(attempts, 1);
+    }
+
     #[tokio::test]
     async fn value_below_minimum_clamped_to_10s() {
         tokio::time::pause();
@@ -1970,8 +2101,8 @@ mod tests {
     // Cancel token fired while a node is mid-execute, not between nodes: the
     // fast-path select! in execute_with_retry must interrupt SlowNode's 60s
     // sleep directly rather than waiting for it to return on its own. Bounded
-    // by an outer timeout so a regression (falling back to awaiting execute()
-    // directly) fails this test fast instead of hanging the suite for 60s.
+    // by an outer timeout so a fall back to awaiting execute()
+    // directly fails this test fast instead of hanging the suite for 60s.
     #[tokio::test]
     async fn cancel_token_interrupts_in_flight_node_execute() {
         let token = CancellationToken::new();
@@ -2120,6 +2251,15 @@ mod tests {
             "data": {}
         }));
         assert_eq!(WorkflowExecutor::resolve_taken_port(&output), "case_3");
+    }
+
+    #[test]
+    fn resolve_taken_port_ignores_on_error_named_by_output_data() {
+        let output = NodeOutput::success(serde_json::json!({ "branch": "on_error", "value": 1 }));
+        assert_eq!(WorkflowExecutor::resolve_taken_port(&output), "output");
+
+        let switch = NodeOutput::success(serde_json::json!({ "branch": "on_error", "port": "case_2" }));
+        assert_eq!(WorkflowExecutor::resolve_taken_port(&switch), "case_2");
     }
 
     #[test]

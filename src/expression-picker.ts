@@ -48,7 +48,7 @@ interface ConnectingCanvas extends SourceGraph {
 }
 
 let _pickerEl: HTMLElement | null = null;
-let _pickerId = 0;
+let _detachPicker: (() => void) | null = null;
 
 const VALUE_MATCH_MAX = 20;
 
@@ -57,6 +57,9 @@ const CHEVRON_SVG = `<svg ${SVG_ATTRS} class="expr-picker-chev"><polyline points
 const CHECK_SVG = `<svg ${SVG_ATTRS}><polyline points="5 13 10 18 19 7"/></svg>`;
 
 export function closeExpressionPicker(): void {
+  const detach = _detachPicker;
+  _detachPicker = null;
+  detach?.();
   if (_pickerEl) {
     _pickerEl.remove();
     _pickerEl = null;
@@ -75,7 +78,6 @@ export function showExpressionPicker(
   opts: PickerOptions = {},
 ): void {
   closeExpressionPicker();
-  const myId = ++_pickerId;
 
   const canvas = (canvasEl as unknown as { __canvas: ConnectingCanvas }).__canvas;
   if (!canvas) return;
@@ -338,11 +340,10 @@ export function showExpressionPicker(
   if (!opts.auto && !mention) search.focus({ preventScroll: true });
 
   const cleanups: Array<() => void> = [];
-  const stillMine = () => myId === _pickerId;
   const detach = () => { for (const c of cleanups.splice(0)) c(); };
+  _detachPicker = detach;
 
   const onOutside = (e: MouseEvent) => {
-    if (!stillMine()) { detach(); return; }
     const t = e.target as Node;
     if (!picker.contains(t) && t !== anchorEl && !anchorEl.contains(t) && !((opts.auto || mention) && t === targetInput)) {
       detach();
@@ -350,14 +351,12 @@ export function showExpressionPicker(
     }
   };
   const armTimer = setTimeout(() => {
-    if (!stillMine()) return;
     document.addEventListener("mousedown", onOutside, true);
     cleanups.push(() => document.removeEventListener("mousedown", onOutside, true));
   }, 80);
   cleanups.push(() => clearTimeout(armTimer));
 
   const onKey = (e: KeyboardEvent) => {
-    if (!stillMine()) { detach(); return; }
     if (mention && e.target === targetInput && !e.isComposing && !e.shiftKey && (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter" || e.key === "Tab")) {
       const items = [...body.querySelectorAll<HTMLElement>(".expr-picker-item")];
       if (items.length === 0) return;
@@ -372,6 +371,7 @@ export function showExpressionPicker(
       return;
     }
     if (e.key === "Escape") {
+      e.stopPropagation();
       detach();
       closeExpressionPicker();
       targetInput.focus();
@@ -382,12 +382,11 @@ export function showExpressionPicker(
       if (next) { e.preventDefault(); next.focus(); }
     }
   };
-  document.addEventListener("keydown", onKey, true);
-  cleanups.push(() => document.removeEventListener("keydown", onKey, true));
+  window.addEventListener("keydown", onKey, true);
+  cleanups.push(() => window.removeEventListener("keydown", onKey, true));
 
   if (mention) {
     const sync = () => {
-      if (!stillMine()) { detach(); return; }
       const caret = targetInput.selectionStart ?? targetInput.value.length;
       const q = mentionQuery(targetInput.value, mention.start, caret);
       if (q === null) { detach(); closeExpressionPicker(); return; }
@@ -399,7 +398,7 @@ export function showExpressionPicker(
       if (query !== "" && !body.querySelector(".expr-picker-item")) { detach(); closeExpressionPicker(); }
     };
     const onBlur = (e: Event) => {
-      if (stillMine() && !picker.contains((e as FocusEvent).relatedTarget as Node | null)) { detach(); closeExpressionPicker(); }
+      if (!picker.contains((e as FocusEvent).relatedTarget as Node | null)) { detach(); closeExpressionPicker(); }
     };
     targetInput.addEventListener("input", sync);
     targetInput.addEventListener("keyup", sync);
@@ -414,9 +413,9 @@ export function showExpressionPicker(
   }
 
   if (opts.auto) {
-    const onType = () => { if (stillMine()) { detach(); closeExpressionPicker(); } };
+    const onType = () => { detach(); closeExpressionPicker(); };
     const onBlur = (e: Event) => {
-      if (stillMine() && !picker.contains((e as FocusEvent).relatedTarget as Node | null)) { detach(); closeExpressionPicker(); }
+      if (!picker.contains((e as FocusEvent).relatedTarget as Node | null)) { detach(); closeExpressionPicker(); }
     };
     targetInput.addEventListener("input", onType, { once: true });
     targetInput.addEventListener("focusout", onBlur);
@@ -501,7 +500,7 @@ function mkRow(cls: string, onClick: () => void): HTMLElement {
   d.className = cls;
   d.setAttribute("role", "button");
   d.setAttribute("tabindex", "0");
-  d.addEventListener("mousedown", (e) => { e.preventDefault(); onClick(); });
+  d.addEventListener("mousedown", (e) => { e.preventDefault(); if (e.button === 0) onClick(); });
   d.addEventListener("keydown", (e) => {
     if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onClick(); }
   });

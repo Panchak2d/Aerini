@@ -1,5 +1,6 @@
 use rusqlite::{Connection, InterruptHandle};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::warn;
 
@@ -75,9 +76,12 @@ pub(super) async fn execute_sqlite(input: NodeInput) -> NodeOutput {
     };
 
     let interrupt_slot: Arc<Mutex<Option<InterruptHandle>>> = Arc::new(Mutex::new(None));
+    let cancelled = Arc::new(AtomicBool::new(false));
     let interrupt_on_drop = {
         let slot = Arc::clone(&interrupt_slot);
+        let cancelled = Arc::clone(&cancelled);
         OnDrop::new(move || {
+            cancelled.store(true, Ordering::SeqCst);
             if let Ok(guard) = slot.lock() {
                 if let Some(handle) = guard.as_ref() {
                     handle.interrupt();
@@ -86,11 +90,15 @@ pub(super) async fn execute_sqlite(input: NodeInput) -> NodeOutput {
         })
     };
     let blocking_slot = Arc::clone(&interrupt_slot);
+    let cancelled = Arc::clone(&cancelled);
     let blocking_result = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let conn = pool.get()
             .map_err(|e| format!("Could not acquire connection for '{}': {}", db_path, e))?;
         if let Ok(mut slot) = blocking_slot.lock() {
             *slot = Some(conn.get_interrupt_handle());
+        }
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("cancelled before the statement started".to_string());
         }
         let result = if is_execute {
             sqlite_run_execute(&conn, &query, &params)
@@ -314,7 +322,6 @@ mod sqlite_run_query_tests {
         assert!(err.contains("SELECT"), "expected read-only rejection, got: {}", err);
     }
 
-    // a WITH-prefixed DELETE must still be rejected once wired into sqlite_run_query itself.
     #[test]
     fn with_prefixed_delete_rejected_by_query_operation() {
         let conn = Connection::open_in_memory().unwrap();
@@ -449,6 +456,41 @@ mod interrupt_tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(released, "connection was never returned to the pool after the future was dropped");
+    }
+
+    #[tokio::test]
+    async fn a_statement_dropped_while_waiting_for_a_connection_never_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("queued.db").to_string_lossy().to_string();
+        let pool = super::super::pool::get_sqlite_pool(&db_path).unwrap();
+        pool.get().unwrap().execute_batch("CREATE TABLE t (x INTEGER)").unwrap();
+        let held: Vec<_> = (0..4).map(|_| pool.get().unwrap()).collect();
+        let input = NodeInput {
+            node_id: "n".to_string(),
+            workflow_id: "wf".to_string(),
+            execution_id: "exec".to_string(),
+            input: json!({ "db_path": db_path, "operation": "execute", "query": "INSERT INTO t (x) VALUES (1)" }),
+            resolved_credentials: std::collections::HashMap::new(),
+            context: ExecutionContext::default(),
+            cancel_token: None,
+        };
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_millis(200), execute_sqlite(input)).await;
+        assert!(outcome.is_err(), "the statement should still be waiting for a connection");
+        drop(held);
+
+        let mut settled = false;
+        for _ in 0..60 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let state = pool.state();
+            if state.idle_connections == state.connections {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "the queued task never gave its connection back");
+        let rows: i64 = pool.get().unwrap().query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "a cancelled statement must not run once a connection frees up");
     }
 }
 

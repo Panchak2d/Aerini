@@ -80,7 +80,7 @@ static SQLITE_POOLS: Lazy<DashMap<String, PoolEntry<Pool<SqliteConnectionManager
 /// attempt, while a slow or unreachable host never delays a different one.
 struct PoolCache<P> {
     ready:   Mutex<HashMap<String, PoolEntry<P>>>,
-    dialing: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    dialing: DashMap<String, Arc<tokio::sync::OnceCell<Result<P, String>>>>,
 }
 
 impl<P: Clone> PoolCache<P> {
@@ -121,7 +121,8 @@ impl<P: Clone> PoolCache<P> {
         self.get_or_connect_for(key, None, connect).await
     }
 
-    /// Like `get_or_connect`, but a pool dialled here is dropped from the cache after `ttl`.
+    /// Like `get_or_connect`, but a pool dialled here is dropped from the cache after `ttl`. Callers
+    /// waiting on the same key share the one attempt's outcome, an error included.
     async fn get_or_connect_for<F, Fut>(&self, key: String, ttl: Option<Duration>, connect: F) -> Result<P, String>
     where
         F: FnOnce() -> Fut,
@@ -130,20 +131,23 @@ impl<P: Clone> PoolCache<P> {
         if let Some(pool) = self.touch(&key) {
             return Ok(pool);
         }
-        let dial_lock = Arc::clone(&*self.dialing.entry(key.clone()).or_default());
-        let outcome = {
-            let _turn = dial_lock.lock().await;
-            match self.touch(&key) {
-                Some(pool) => Ok(pool),
-                None => connect().await.inspect(|pool| {
-                    let mut ready = self.ready();
-                    make_room(&mut ready);
-                    let now = Instant::now();
-                    ready.insert(key.clone(), PoolEntry { pool: pool.clone(), last_used: now, expires: ttl.map(|t| now + t) });
-                }),
-            }
-        };
-        self.dialing.remove(&key);
+        let attempt = Arc::clone(&*self.dialing.entry(key.clone()).or_default());
+        let outcome = attempt
+            .get_or_init(|| async {
+                let outcome = match self.touch(&key) {
+                    Some(pool) => Ok(pool),
+                    None => connect().await.inspect(|pool| {
+                        let mut ready = self.ready();
+                        make_room(&mut ready);
+                        let now = Instant::now();
+                        ready.insert(key.clone(), PoolEntry { pool: pool.clone(), last_used: now, expires: ttl.map(|t| now + t) });
+                    }),
+                };
+                self.dialing.remove_if(&key, |_, current| Arc::ptr_eq(current, &attempt));
+                outcome
+            })
+            .await
+            .clone();
         outcome
     }
 }
@@ -166,16 +170,19 @@ pub(super) struct SqlxTarget {
     pub(super) pinned: Vec<IpAddr>,
     /// The URL's host is a DNS name that `pinned` replaces.
     pub(super) from_name: bool,
+    /// Pools dialled under different policies must not share a cache entry.
+    pub(super) policy: SsrfPolicy,
 }
 
 impl SqlxTarget {
-    /// Pools dialled at different addresses must not share a cache entry.
+    /// Pools dialled at different addresses or under different policies must not share a cache entry.
     fn cache_key(&self, url: &str) -> String {
-        if self.pinned.is_empty() {
-            return pool_key(url);
-        }
+        let policy = match self.policy {
+            SsrfPolicy::Strict => "strict",
+            SsrfPolicy::AllowLocal => "local",
+        };
         let addrs: Vec<String> = self.pinned.iter().map(|ip| ip.to_string()).collect();
-        pool_key(&format!("{url}\0{}", addrs.join(",")))
+        pool_key(&format!("{url}\0{policy}\0{}", addrs.join(",")))
     }
 
     fn pool_ttl(&self) -> Option<Duration> {
@@ -210,6 +217,17 @@ pub(super) fn pinned_addresses(addrs: &[IpAddr], is_domain: bool, verifies_hostn
     pinned
 }
 
+/// Parses a Postgres URL without letting the host's `PGPASSWORD` or `~/.pgpass` fill a password the
+/// URL does not carry: the driver would send it to whichever server the URL names.
+fn pg_connect_options(url: &str) -> Result<sqlx::postgres::PgConnectOptions, String> {
+    use std::str::FromStr;
+    let options = sqlx::postgres::PgConnectOptions::from_str(url)
+        .map_err(|e| scrub_url_in_error(&format!("Invalid connection URL: {}", e)))?;
+    let carries_password = url::Url::parse(url)
+        .is_ok_and(|u| u.password().is_some() || u.query_pairs().any(|(k, _)| k == "password"));
+    Ok(if carries_password { options } else { options.password("") })
+}
+
 /// SSRF check on the host and port the Postgres or MySQL driver will dial. The
 /// driver lets query parameters (`?host=`, `?hostaddr=`, `?port=`, `?socket=`)
 /// override the URL's own host, so the URL host alone proves nothing. Unix
@@ -222,8 +240,7 @@ pub(super) async fn check_sqlx_target(url: &str, mysql: bool, policy: SsrfPolicy
         let verifies = matches!(o.get_ssl_mode(), sqlx::mysql::MySqlSslMode::VerifyIdentity);
         (o.get_host().to_string(), o.get_port(), o.get_socket().is_some(), verifies)
     } else {
-        let o = sqlx::postgres::PgConnectOptions::from_str(url)
-            .map_err(|e| scrub_url_in_error(&format!("Invalid connection URL: {}", e)))?;
+        let o = pg_connect_options(url)?;
         let verifies = matches!(o.get_ssl_mode(), sqlx::postgres::PgSslMode::VerifyFull);
         (o.get_host().to_string(), o.get_port(), o.get_socket().is_some() || o.get_host().starts_with('/'), verifies)
     };
@@ -232,7 +249,7 @@ pub(super) async fn check_sqlx_target(url: &str, mysql: bool, policy: SsrfPolicy
     }
     let validated = crate::nodes::util::resolve_db_host_validated(&host, port, policy).await?;
     let pinned = pinned_addresses(&validated.addrs, validated.is_domain, verifies_hostname);
-    Ok(SqlxTarget { from_name: validated.is_domain && !pinned.is_empty(), pinned })
+    Ok(SqlxTarget { from_name: validated.is_domain && !pinned.is_empty(), pinned, policy })
 }
 
 // ── SQLite helpers ────────────────────────────────────────────────────────────
@@ -317,9 +334,7 @@ pub fn start_pool_eviction_task(rt: &tokio::runtime::Handle) {
 
 pub(super) async fn get_pg_pool(url: &str, target: &SqlxTarget) -> Result<sqlx::PgPool, String> {
     PG_POOLS.get_or_connect_for(target.cache_key(url), target.pool_ttl(), || async {
-        use std::str::FromStr;
-        let base = sqlx::postgres::PgConnectOptions::from_str(url)
-            .map_err(|e| scrub_url_in_error(&format!("Invalid connection URL: {}", e)))?;
+        let base = pg_connect_options(url)?;
         let attempts: Vec<_> = if target.pinned.is_empty() {
             vec![base]
         } else {
@@ -534,6 +549,122 @@ mod cache_cap_tests {
         tokio::time::sleep(Duration::from_millis(60)).await;
         let again = cache.get_or_connect_for("k".to_string(), ttl, || async { Ok(3) }).await;
         assert_eq!(again, Ok(3));
+    }
+
+    #[tokio::test]
+    async fn waiters_share_a_failed_dial_and_the_next_caller_dials_again() {
+        use super::PoolCache;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let cache: Arc<PoolCache<u32>> = Arc::new(PoolCache::new());
+        let dials = Arc::new(AtomicUsize::new(0));
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+
+        let first = {
+            let (cache, dials) = (Arc::clone(&cache), Arc::clone(&dials));
+            tokio::spawn(async move {
+                cache
+                    .get_or_connect("a".to_string(), || async {
+                        dials.fetch_add(1, Ordering::SeqCst);
+                        gate.await.ok();
+                        Err("down".to_string())
+                    })
+                    .await
+            })
+        };
+        let waiters: Vec<_> = (0..2)
+            .map(|_| {
+                let (cache, dials) = (Arc::clone(&cache), Arc::clone(&dials));
+                tokio::spawn(async move {
+                    cache
+                        .get_or_connect("a".to_string(), || async {
+                            dials.fetch_add(1, Ordering::SeqCst);
+                            Ok(9)
+                        })
+                        .await
+                })
+            })
+            .collect();
+        loop {
+            let holders = cache.dialing.get("a").map(|attempt| Arc::strong_count(&*attempt));
+            if holders == Some(4) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        release.send(()).unwrap();
+
+        assert_eq!(first.await.unwrap(), Err("down".to_string()));
+        for waiter in waiters {
+            assert_eq!(waiter.await.unwrap(), Err("down".to_string()));
+        }
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+        assert_eq!(cache.get_or_connect("a".to_string(), || async { Ok(5) }).await, Ok(5));
+        assert!(cache.dialing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_the_dialling_caller_lets_the_next_caller_dial() {
+        use super::PoolCache;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let cache: Arc<PoolCache<u32>> = Arc::new(PoolCache::new());
+        let started = Arc::new(AtomicUsize::new(0));
+        let stuck = {
+            let (cache, started) = (Arc::clone(&cache), Arc::clone(&started));
+            tokio::spawn(async move {
+                cache
+                    .get_or_connect("a".to_string(), || async {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending::<Result<u32, String>>().await
+                    })
+                    .await
+            })
+        };
+        while started.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        stuck.abort();
+        let _ = stuck.await;
+
+        let next = tokio::time::timeout(
+            Duration::from_secs(1),
+            cache.get_or_connect("a".to_string(), || async { Ok(7) }),
+        )
+        .await
+        .expect("a dropped dial must not block the next caller");
+        assert_eq!(next, Ok(7));
+        assert!(cache.dialing.is_empty());
+    }
+
+    #[test]
+    fn pool_cache_key_differs_between_ssrf_policies() {
+        use super::SqlxTarget;
+        use crate::nodes::util::SsrfPolicy;
+
+        let target = |policy| SqlxTarget { pinned: Vec::new(), from_name: false, policy };
+        let url = "postgres://u@db.example/app?sslmode=verify-full";
+        assert_ne!(target(SsrfPolicy::Strict).cache_key(url), target(SsrfPolicy::AllowLocal).cache_key(url));
+        assert_eq!(target(SsrfPolicy::Strict).cache_key(url), target(SsrfPolicy::Strict).cache_key(url));
+    }
+
+    #[test]
+    fn postgres_url_without_a_password_ignores_the_host_environment() {
+        use super::pg_connect_options;
+
+        std::env::set_var("PGPASSWORD", "ambient-secret");
+        let bare = format!("{:?}", pg_connect_options("postgres://u@db.example/app").unwrap());
+        let in_url = format!("{:?}", pg_connect_options("postgres://u:given@db.example/app").unwrap());
+        let in_query = format!("{:?}", pg_connect_options("postgres://u@db.example/app?password=queried").unwrap());
+        std::env::remove_var("PGPASSWORD");
+
+        assert!(!bare.contains("ambient-secret"), "bare options unexpectedly contained ambient password");
+        assert!(bare.contains("password: Some(\"\")"), "bare options did not force empty password");
+        assert!(in_url.contains("password: Some(\"given\")"), "URL password was not preserved in parsed options");
+        assert!(in_query.contains("password: Some(\"queried\")"), "query password was not preserved in parsed options");
     }
 
     #[test]

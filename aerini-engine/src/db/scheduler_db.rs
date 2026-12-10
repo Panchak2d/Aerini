@@ -1,6 +1,6 @@
 //! `SchedulerDb` trait implementation for [`super::WorkflowDb`].
 
-use super::WorkflowDb;
+use super::{collect_readable, WorkflowDb};
 use crate::scheduler::{ScheduledJobRow, SchedulerDb};
 
 impl SchedulerDb for WorkflowDb {
@@ -25,7 +25,7 @@ impl SchedulerDb for WorkflowDb {
                 created_at:    row.get(9)?,
             })
         }).map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        collect_readable(rows, "scheduled job")
     }
 
     fn scheduler_list_paginated(&self, offset: usize, limit: usize) -> Result<(Vec<ScheduledJobRow>, usize), String> {
@@ -55,7 +55,7 @@ impl SchedulerDb for WorkflowDb {
                 created_at:    row.get(9)?,
             }),
         ).map_err(|e| e.to_string())?;
-        let items = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        let items = collect_readable(rows, "scheduled job")?;
         Ok((items, total))
     }
 
@@ -80,7 +80,7 @@ impl SchedulerDb for WorkflowDb {
                 created_at:    row.get(9)?,
             })
         }).map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        collect_readable(rows, "scheduled job")
     }
 
     fn scheduler_upsert(&self, row: &ScheduledJobRow) -> Result<(), String> {

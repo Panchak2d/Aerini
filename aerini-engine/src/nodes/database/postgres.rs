@@ -247,7 +247,7 @@ fn verbatim_region_end(chars: &[char], i: usize) -> Option<usize> {
         }
         '"' => Some(quoted_end(chars, i, '"', false)),
         '-' if chars.get(i + 1) == Some(&'-') => {
-            Some(chars[i..].iter().position(|&c| c == '\n').map_or(chars.len(), |p| i + p))
+            Some(chars[i..].iter().position(|&c| c == '\n' || c == '\r').map_or(chars.len(), |p| i + p))
         }
         '/' if chars.get(i + 1) == Some(&'*') => Some(block_comment_end(chars, i)),
         '$' => dollar_quote_end(chars, i),
@@ -404,6 +404,12 @@ fn decode_pg_raw(raw: &sqlx::postgres::PgValueRef<'_>, type_info: &sqlx::postgre
 #[cfg(test)]
 mod tests {
     use super::rewrite_pg_placeholders;
+
+    #[test]
+    fn question_mark_after_a_comment_ended_by_a_carriage_return_is_a_placeholder() {
+        assert_eq!(rewrite_pg_placeholders("SELECT 1 -- a\r, ?"), "SELECT 1 -- a\r, $1");
+        assert_eq!(rewrite_pg_placeholders("SELECT 1 -- a?\r\n, ?"), "SELECT 1 -- a?\r\n, $1");
+    }
 
     #[test]
     fn single_placeholder_rewritten() {

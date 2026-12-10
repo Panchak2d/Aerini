@@ -249,3 +249,46 @@ describe("showExpressionPicker — auto mode", () => {
     expect(document.activeElement).toBe(targetInput);
   });
 });
+
+describe("showExpressionPicker — closing and activation", () => {
+  const key = (target: EventTarget, k: string) => target.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }));
+
+  it("escape_after_a_pick_does_not_pull_focus_back_to_the_field", () => {
+    const canvasEl = makeCanvas([{ from: "node_1", to: "current", fromId: "node_1", fromName: "Feed" }]);
+    document.body.appendChild(canvasEl);
+    showExpressionPicker(anchorEl, targetInput, "current", canvasEl);
+    clickItem("{{Feed.output}}");
+    const other = document.createElement("input");
+    document.body.appendChild(other);
+    other.focus();
+    key(other, "Escape");
+    expect(document.activeElement).toBe(other);
+  });
+
+  it("escape_in_the_picker_closes_only_the_picker_and_the_next_escape_passes_through", () => {
+    const canvasEl = makeCanvas([]);
+    document.body.appendChild(canvasEl);
+    const seen: boolean[] = [];
+    const popoverEsc = (e: KeyboardEvent) => { if (e.key === "Escape") seen.push(true); };
+    document.addEventListener("keydown", popoverEsc, true);
+    showExpressionPicker(anchorEl, targetInput, "current", canvasEl);
+    key(targetInput, "Escape");
+    expect(document.querySelector(".expr-picker")).toBeNull();
+    expect(seen).toEqual([]);
+    key(targetInput, "Escape");
+    expect(seen).toEqual([true]);
+    document.removeEventListener("keydown", popoverEsc, true);
+  });
+
+  it("a_right_click_on_a_row_inserts_nothing_and_a_left_click_does", () => {
+    const canvasEl = makeCanvas([{ from: "node_1", to: "current", fromId: "node_1", fromName: "Feed" }]);
+    document.body.appendChild(canvasEl);
+    showExpressionPicker(anchorEl, targetInput, "current", canvasEl);
+    const rowEl = document.querySelector<HTMLElement>('[data-expr="{{Feed.output}}"]')!;
+    rowEl.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 2 }));
+    expect(targetInput.value).toBe("");
+    expect(document.querySelector(".expr-picker")).not.toBeNull();
+    rowEl.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 }));
+    expect(targetInput.value).toBe("{{Feed.output}}");
+  });
+});
