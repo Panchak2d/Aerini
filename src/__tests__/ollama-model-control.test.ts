@@ -1,6 +1,8 @@
 /* @vitest-environment jsdom */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { OllamaProbe, PullProgress } from "../ipc/providers";
+import { deleteOllamaModel } from "../ipc/providers";
+import { showConfirm } from "../confirm";
 
 const probeMock = vi.fn<(t: unknown) => Promise<OllamaProbe>>();
 const pullMock = vi.fn<(id: string, t: unknown, m: string, cb: (p: PullProgress) => void) => Promise<"done" | "cancelled">>();
@@ -32,6 +34,14 @@ describe("pull progress formatting", () => {
     expect(formatDuration(30)).toBe("less than a minute");
     expect(formatDuration(150)).toBe("3 min");
     expect(formatDuration(3 * 3600 + 60)).toBe("3 h 1 min");
+  });
+
+  it("rolls over to the next unit instead of printing 1000 or 60", () => {
+    expect(formatBytes(999_999)).toBe("1 MB");
+    expect(formatBytes(999_999_999)).toBe("1.0 GB");
+    expect(formatBytes(999.6)).toBe("1 KB");
+    expect(formatDuration(3599.9)).toBe("1 h");
+    expect(formatDuration(3600)).toBe("1 h");
   });
 
   it("keeps the bar fraction monotonic and stays indeterminate until a total is known", () => {
@@ -131,5 +141,96 @@ describe("mountOllamaModelControl: settings edited mid-download", () => {
     expect(probeMock).toHaveBeenCalledTimes(1);
     c.dispose();
     vi.useRealTimers();
+  });
+});
+
+describe("mountOllamaModelControl: one action at a time", () => {
+  const SELECTORS = { pull: ".ollama-ctl-row button:first-child", del: ".ollama-ctl-row button:last-child", cancel: ".ollama-ctl-progress button" };
+  let model: string;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    probeMock.mockReset().mockResolvedValue(OLLAMA);
+    pullMock.mockReset();
+    cancelMock.mockReset().mockResolvedValue();
+    vi.mocked(deleteOllamaModel).mockClear();
+    vi.mocked(showConfirm).mockReset().mockResolvedValue(true);
+    model = "llama3.2";
+  });
+  afterEach(() => vi.useRealTimers());
+
+  const mount = async () => {
+    const c = mountOllamaModelControl({ getTarget: () => TARGET, getModel: () => model, onModelsChanged: () => {} });
+    await vi.advanceTimersByTimeAsync(300);
+    const btn = (k: keyof typeof SELECTORS) => c.el.querySelector(SELECTORS[k]) as HTMLButtonElement;
+    return { c, btn };
+  };
+
+  it("a second click while the server check is pending starts one pull and blocks Delete", async () => {
+    pullMock.mockReturnValue(new Promise(() => {}));
+    const { c, btn } = await mount();
+    let answer: (p: OllamaProbe) => void = () => {};
+    probeMock.mockReturnValueOnce(new Promise<OllamaProbe>((r) => { answer = r; }));
+    btn("pull").click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(btn("pull").disabled).toBe(true);
+    expect(btn("del").disabled).toBe(true);
+    btn("pull").click();
+    btn("del").click();
+    answer(OLLAMA);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pullMock).toHaveBeenCalledTimes(1);
+    expect(showConfirm).not.toHaveBeenCalled();
+    expect(deleteOllamaModel).not.toHaveBeenCalled();
+    c.dispose();
+  });
+
+  it("declining the confirm for a remote server frees the buttons again", async () => {
+    const { c, btn } = await mount();
+    probeMock.mockResolvedValue({ ...OLLAMA, loopback: false });
+    vi.mocked(showConfirm).mockResolvedValue(false);
+    btn("pull").click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pullMock).not.toHaveBeenCalled();
+    expect(btn("pull").disabled).toBe(false);
+    expect(btn("del").disabled).toBe(false);
+    c.dispose();
+  });
+
+  it("a failed cancel puts Cancel back and says so, and the pull's own end still settles the state", async () => {
+    let finish: (v: "cancelled") => void = () => {};
+    pullMock.mockReturnValue(new Promise<"cancelled">((r) => { finish = r; }));
+    cancelMock.mockRejectedValue(new Error("ERR: connection lost"));
+    const { c, btn } = await mount();
+    btn("pull").click();
+    await vi.advanceTimersByTimeAsync(0);
+    btn("cancel").click();
+    await vi.advanceTimersByTimeAsync(0);
+    const status = c.el.querySelector("[role=status]") as HTMLElement;
+    expect(btn("cancel").disabled).toBe(false);
+    expect(btn("cancel").textContent).toBe("Cancel");
+    expect(status.textContent).toBe("Couldn't stop the download: connection lost");
+    expect(status.className).toContain("config-hint-warn");
+    finish("cancelled");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(status.textContent).toContain("Download stopped");
+    c.dispose();
+  });
+
+  it("a cancel that fails after the pull already ended adds no warning", async () => {
+    let finish: (v: "cancelled") => void = () => {};
+    pullMock.mockReturnValue(new Promise<"cancelled">((r) => { finish = r; }));
+    let fail: (e: Error) => void = () => {};
+    cancelMock.mockReturnValue(new Promise<void>((_, rej) => { fail = rej; }));
+    const { c, btn } = await mount();
+    btn("pull").click();
+    await vi.advanceTimersByTimeAsync(0);
+    btn("cancel").click();
+    finish("cancelled");
+    await vi.advanceTimersByTimeAsync(0);
+    fail(new Error("no such pull"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(c.el.querySelector("[role=status]")?.textContent).toContain("Download stopped");
+    c.dispose();
   });
 });

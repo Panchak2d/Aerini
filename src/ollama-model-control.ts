@@ -14,23 +14,24 @@ import {
 /** Decimal units, matching what Ollama itself reports. */
 export function formatBytes(n: number): string {
   if (!Number.isFinite(n) || n < 0) return "0 B";
-  if (n < 1000) return `${Math.round(n)} B`;
+  if (Math.round(n) < 1000) return `${Math.round(n)} B`;
   const units = ["KB", "MB", "GB", "TB"];
   let value = n;
   let i = -1;
   do {
     value /= 1000;
     i++;
-  } while (value >= 1000 && i < units.length - 1);
+  } while (i < units.length - 1 && Number(value.toFixed(i >= 2 ? 1 : 0)) >= 1000);
   return `${value.toFixed(i >= 2 ? 1 : 0)} ${units[i]}`;
 }
 
 export function formatDuration(seconds: number): string {
   if (seconds < 60) return "less than a minute";
-  if (seconds < 3600) return `${Math.ceil(seconds / 60)} min`;
-  const h = Math.floor(seconds / 3600);
-  const m = Math.ceil((seconds % 3600) / 60);
-  return m === 60 ? `${h + 1} h` : `${h} h ${m} min`;
+  const minutes = Math.ceil(seconds / 60);
+  if (minutes < 60) return `${minutes} min`;
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return m === 0 ? `${h} h` : `${h} h ${m} min`;
 }
 
 export function describePhase(phase: PullPhase): string {
@@ -119,7 +120,7 @@ export interface OllamaControl {
   dispose(): void;
 }
 
-type Busy = "pulling" | "cancelling" | "deleting" | null;
+type Busy = "checking" | "pulling" | "cancelling" | "deleting" | null;
 
 const PROBE_DEBOUNCE_MS = 250;
 
@@ -311,6 +312,33 @@ export function mountOllamaModelControl(host: OllamaControlHost): OllamaControl 
     return null;
   }
 
+  /** Holds `busy` for the whole check-and-confirm stretch, so a second click
+   *  can't start another pull or delete while the first still waits on the
+   *  probe or on the confirm dialog. On success `busy` stays "checking" and
+   *  the caller replaces it at once; otherwise it is released here. */
+  async function preflight(
+    target: OllamaTarget,
+    button: HTMLElement,
+    hadFocus: boolean,
+    approve: (server: OllamaProbe) => Promise<boolean>,
+  ): Promise<boolean> {
+    busy = "checking";
+    render();
+    let ready = false;
+    try {
+      const server = await confirmServer(target);
+      if (server && !disposed) ready = await approve(server);
+    } finally {
+      if (!disposed && !ready) {
+        if (busy === "checking") busy = null;
+        render();
+        restoreFocus(button, hadFocus);
+        settle();
+      }
+    }
+    return ready && !disposed;
+  }
+
   async function onPull(): Promise<void> {
     if (busy || disposed) return;
     const model = host.getModel().trim();
@@ -325,19 +353,22 @@ export function mountOllamaModelControl(host: OllamaControlHost): OllamaControl 
     }
     row.hidden = false;
     setStatus("");
-    const server = await confirmServer(target);
-    if (!server || disposed) return;
-    if (!server.loopback) {
-      const ok = await showConfirm(
-        `Download "${model}" onto ${hostLabel(target)}? That server isn't on this computer, so the download uses its disk space and network.`,
-        false,
-        "Download",
-        "neutral",
-      );
-      if (!ok || disposed) return;
-    }
-
     const hadFocus = focusIsInside();
+    const approved = await preflight(
+      target,
+      pullBtn,
+      hadFocus,
+      async (server) =>
+        server.loopback ||
+        showConfirm(
+          `Download "${model}" onto ${hostLabel(target)}? That server isn't on this computer, so the download uses its disk space and network.`,
+          false,
+          "Download",
+          "neutral",
+        ),
+    );
+    if (!approved) return;
+
     const pullId = newPullId();
     currentPullId = pullId;
     meter = new PullMeter();
@@ -376,12 +407,20 @@ export function mountOllamaModelControl(host: OllamaControlHost): OllamaControl 
 
   async function onCancel(): Promise<void> {
     if (busy !== "pulling") return;
+    const pullId = currentPullId;
+    const hadFocus = focusIsInside();
     busy = "cancelling";
     render();
     try {
-      await cancelOllamaPull(currentPullId);
-    } catch {
-      /* the pull may have just ended; its own result settles the state */
+      await cancelOllamaPull(pullId);
+    } catch (err) {
+      // The pull may have just ended, in which case its own result settles
+      // the state; only a download that is still running needs the notice.
+      if (disposed || busy !== "cancelling" || currentPullId !== pullId) return;
+      busy = "pulling";
+      render();
+      restoreFocus(cancelBtn, hadFocus);
+      setStatus(`Couldn't stop the download: ${describeModelFetchError(err)}`, true);
     }
   }
 
@@ -399,17 +438,17 @@ export function mountOllamaModelControl(host: OllamaControlHost): OllamaControl 
     }
     row.hidden = false;
     setStatus("");
-    const server = await confirmServer(target);
-    if (!server || disposed) return;
-    const ok = await showConfirm(
-      `Delete "${model}" from ${hostLabel(target)}? This frees its disk space. You can download it again later.`,
-      true,
-      "Delete model",
-      "danger",
-    );
-    if (!ok || disposed) return;
-
     const hadFocus = focusIsInside();
+    const approved = await preflight(target, deleteBtn, hadFocus, () =>
+      showConfirm(
+        `Delete "${model}" from ${hostLabel(target)}? This frees its disk space. You can download it again later.`,
+        true,
+        "Delete model",
+        "danger",
+      ),
+    );
+    if (!approved) return;
+
     busy = "deleting";
     render();
     setStatus(`Deleting ${model}…`);

@@ -60,6 +60,10 @@ pub(crate) fn root_from_metadata(
 /// guaranteed to sit inside the canonical `root`, even when the tail of it does
 /// not exist yet.
 ///
+/// The check and the caller's later open are separate steps, so a process that
+/// can create entries inside `root` can still swap a checked directory for a
+/// symlink in between. std has no handle-relative open to close that window.
+///
 /// The deepest existing ancestor is canonicalized (dereferencing every symlink
 /// on the way, intermediate directories included) and checked for containment;
 /// the missing tail is then re-joined. A tail component that exists but could

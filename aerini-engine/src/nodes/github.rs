@@ -32,6 +32,17 @@ fn parse_issue_number(v: &Value) -> Option<u64> {
     (n > 0).then_some(n)
 }
 
+/// GitHub reports both its primary and secondary rate limits as a 403 (or a
+/// 429): `x-ratelimit-remaining: 0`, a `retry-after` header, or a message that
+/// names the limit. The request was refused before it ran, so retrying it
+/// cannot create a duplicate.
+fn is_rate_limited(status: u16, headers: &reqwest::header::HeaderMap, message: &str) -> bool {
+    status == 403
+        && (headers.get("x-ratelimit-remaining").is_some_and(|v| v.as_bytes() == b"0")
+            || headers.contains_key("retry-after")
+            || message.to_ascii_lowercase().contains("rate limit"))
+}
+
 pub struct GitHubNode;
 
 #[async_trait]
@@ -148,6 +159,7 @@ impl Node for GitHubNode {
         {
             Ok(resp) => {
                 let status = resp.status().as_u16();
+                let headers = resp.headers().clone();
                 match super::util::read_json_response_capped(resp).await {
                     Ok(v) => {
                         // GitHub returns 201 Created on success.
@@ -159,11 +171,12 @@ impl Node for GitHubNode {
                             NodeOutput::success_with_logs(v, vec![log])
                         } else {
                             let msg = v["message"].as_str().unwrap_or("unknown error").to_string();
-                            NodeOutput::failure(super::util::provider_error(
-                                status,
-                                "GITHUB_ERROR",
-                                format!("HTTP {}: {}", status, msg),
-                            ))
+                            let detail = format!("HTTP {}: {}", status, msg);
+                            if is_rate_limited(status, &headers, &msg) {
+                                NodeOutput::failure(NodeError::recoverable("RATE_LIMITED", detail))
+                            } else {
+                                NodeOutput::failure(super::util::provider_error(status, "GITHUB_ERROR", detail))
+                            }
                         }
                     }
                     Err(e) => NodeOutput::failure(super::util::provider_error(
@@ -196,6 +209,24 @@ mod validation_tests {
         assert!(!is_valid_repo(".."));
         assert!(!is_valid_repo("a/../b"));
         assert!(!is_valid_repo("a?b"));
+    }
+
+    #[test]
+    fn a_403_is_a_rate_limit_only_when_github_says_so() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        let with = |name: &'static str, value: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(name, HeaderValue::from_static(value));
+            h
+        };
+        let none = HeaderMap::new();
+
+        assert!(is_rate_limited(403, &with("x-ratelimit-remaining", "0"), "Forbidden"));
+        assert!(is_rate_limited(403, &with("retry-after", "60"), "Forbidden"));
+        assert!(is_rate_limited(403, &none, "You have exceeded a secondary rate limit."));
+        assert!(!is_rate_limited(403, &with("x-ratelimit-remaining", "4999"), "Resource not accessible by personal access token"));
+        assert!(!is_rate_limited(403, &none, "Must have admin rights to Repository."));
+        assert!(!is_rate_limited(404, &with("x-ratelimit-remaining", "0"), "Not Found"));
     }
 
     #[test]

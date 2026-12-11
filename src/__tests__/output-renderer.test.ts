@@ -1,5 +1,6 @@
+/* @vitest-environment jsdom */
 import { describe, it, expect, vi } from "vitest";
-import { extractPreview, syntaxHighlight, renderErrorsTab, renderSummaryTab, renderLogsView, renderDebugView, ICON_CIRCLE_ALERT } from "../output-renderer";
+import { extractPreview, syntaxHighlight, renderErrorsTab, renderSummaryTab, renderResultsTab, renderLogsView, renderDebugView, ICON_CIRCLE_ALERT } from "../output-renderer";
 import type { WorkflowResult } from "../ipc/workflow";
 
 // output-renderer.ts imports invoke/convertFileSrc from @tauri-apps/api/core.
@@ -94,7 +95,7 @@ describe("syntaxHighlight — XSS escaping", () => {
 });
 
 // ---------------------------------------------------------------------------
-// syntaxHighlight — span wrapping (values that survive escapeHtml unchanged)
+// syntaxHighlight — span wrapping for literals
 // ---------------------------------------------------------------------------
 
 describe("syntaxHighlight — literal keyword spans", () => {
@@ -121,7 +122,6 @@ describe("syntaxHighlight — literal keyword spans", () => {
 
 describe("syntaxHighlight — balanced span tags", () => {
   it("all opened spans are closed — no orphan tags", () => {
-    // Use JSON with only literals that survive escapeHtml (no string values)
     const out = syntaxHighlight(JSON.stringify([1, true, null, false, 42]));
     const opens  = (out.match(/<span/g)  ?? []).length;
     const closes = (out.match(/<\/span>/g) ?? []).length;
@@ -130,13 +130,22 @@ describe("syntaxHighlight — balanced span tags", () => {
   });
 });
 
-describe("syntaxHighlight — string values (behaviour note)", () => {
-  it("double-quote chars are HTML-escaped to &quot; — json-str spans are NOT produced", () => {
-    // This documents the actual behaviour: escapeHtml converts " → &quot; before
-    // the span-wrapping regex runs, so no json-str or json-key spans are emitted.
-    const out = syntaxHighlight('"hello"');
-    expect(out).toBe("&quot;hello&quot;");
-    expect(out).not.toContain("json-str");
+describe("syntaxHighlight — string values and keys", () => {
+  it("wraps a string value in json-str and a key in json-key, with quotes escaped", () => {
+    expect(syntaxHighlight('"hello"')).toBe('<span class="json-str">&quot;hello&quot;</span>');
+    expect(syntaxHighlight(JSON.stringify({ a: 1 }, null, 2))).toContain('<span class="json-key">&quot;a&quot;:</span>');
+  });
+
+  it("keeps an apostrophe, keywords and digits inside one string span", () => {
+    const out = syntaxHighlight(JSON.stringify({ name: "it's 5 true" }));
+    expect(out).toContain('<span class="json-str">&quot;it&#39;s 5 true&quot;</span>');
+    expect(out).not.toContain("json-bool");
+    expect(out).not.toContain("json-num");
+  });
+
+  it("keeps an escaped quote and markup inside the string span, escaped", () => {
+    const out = syntaxHighlight(JSON.stringify("say \"hi\" <b>"));
+    expect(out).toBe('<span class="json-str">&quot;say \\&quot;hi\\&quot; &lt;b&gt;&quot;</span>');
   });
 });
 
@@ -202,6 +211,11 @@ describe("renderSummaryTab — node type label escaping", () => {
 
   it("known type id renders its short label", () => {
     expect(summaryFor("shell_exec")).toContain(">Shell</span>");
+  });
+
+  it("email and notification nodes get their own labels", () => {
+    expect(summaryFor("email_send")).toContain(">Email</span>");
+    expect(summaryFor("notification")).toContain(">Notification</span>");
   });
 
   it("unknown type id containing HTML metacharacters is escaped, not injected raw", () => {
@@ -276,5 +290,50 @@ describe("renderLogsView — data-node-id", () => {
     expect(html).not.toContain('"><script>');
     expect(html).not.toContain("<script>");
     expect(html).toContain("&quot;&gt;&lt;script&gt;");
+  });
+});
+
+describe("renderSummaryTab — error hint fallback", () => {
+  function hintFor(message: string): string | null {
+    const result: WorkflowResult = {
+      execution_id: "e1", workflow_id: "w1", success: false,
+      node_outputs: {},
+      logs: [{ level: "error", message, timestamp: new Date().toISOString() }],
+    };
+    const html = renderSummaryTab(result, new Map());
+    return html.match(/sum-error-hint">([^<]*)</)?.[1] ?? null;
+  }
+
+  it("a status code as a whole word picks its hint, ahead of the word timeout", () => {
+    expect(hintFor("HTTP 401 from server")).toContain("Authentication failed");
+    expect(hintFor("401 Unauthorized after a token timeout")).toContain("Authentication failed");
+  });
+
+  it("digits or words that only contain a keyword pick no hint", () => {
+    expect(hintFor("listening on port 4040 failed")).toBeNull();
+    expect(hintFor("bad value in row 1401")).toBeNull();
+    expect(hintFor("at parseValue (feed.js:3)")).toBeNull();
+  });
+});
+
+describe("renderResultsTab — Output node value", () => {
+  function shown(out: unknown): string {
+    const result: WorkflowResult = {
+      execution_id: "e1", workflow_id: "w1", success: true,
+      node_outputs: { n1: out },
+      logs: [],
+    };
+    const nodes = new Map([["n1", { data: { name: "Out", node_type_id: "output" } }]]);
+    return renderResultsTab(result, nodes as unknown as Parameters<typeof renderResultsTab>[1]).innerHTML;
+  }
+
+  it("a null value shows the empty message, not the whole output object", () => {
+    const html = shown({ label: "Answer", type: "text", value: null });
+    expect(html).toContain("No output value");
+    expect(html).not.toContain("res-code");
+  });
+
+  it("a plain value still shows as text", () => {
+    expect(shown({ label: "Answer", type: "text", value: "42 apples" })).toContain("42 apples");
   });
 });

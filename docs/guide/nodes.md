@@ -200,7 +200,9 @@ Read, write, or delete a file at a path on the host machine.
 
 **Output:** `content`, `exists`, `bytes`, `path`.
 
-`read` takes regular files up to 50 MB (`FILE_TOO_LARGE` above that, `NOT_A_FILE` for a directory or device). On a server with `--file-sandbox-dir`, every path must stay inside that directory: a symlink is followed only when its target is inside too, a link that points nowhere is refused, and `delete` on a symlink removes the link, not its target.
+`read` takes regular files up to 50 MiB as text, and up to 7.5 MiB with `base64` so that the encoded result stays within the 10 MiB that Collect Files and the other file nodes accept (`FILE_TOO_LARGE` above the limit, `NOT_A_FILE` for a directory or device). `exists` answers `false` only when the file is missing; if the check itself fails (for example, permission denied on a parent folder) the node fails with `READ_ERR` instead. `write` replaces the file in place, so a crash or a full disk part-way through can leave a short file.
+
+On a server with `--file-sandbox-dir`, every path must stay inside that directory: a symlink is followed only when its target is inside too, a link that points nowhere is refused, and `delete` on a symlink removes the link, not its target. The check runs before the file is opened, so it does not stop another process that can create files inside the directory from swapping a folder for a symlink in between. Save to Folder and the SQLite option of Database use the same check and have the same limit.
 
 ### Save to Folder
 
@@ -282,7 +284,7 @@ Upload video or image content to YouTube, Instagram, or TikTok.
 
 ## Integrations
 
-A `429 Too Many Requests` from a provider fails the node with the retryable code `RATE_LIMITED` instead of the node's own error code, so a retry policy can try again. For the nodes listed under **Retries** above, a `502`, `503` or `504` fails with the retryable code `UPSTREAM_UNAVAILABLE` the same way. Provider response bodies are read up to 10 MB, and a Discord or SendGrid error shows at most the first 1 KiB of the provider's reply.
+A `429 Too Many Requests` from a provider fails the node with the retryable code `RATE_LIMITED` instead of the node's own error code, so a retry policy can try again. GitHub reports its rate limits as a `403` as well; a `403` that GitHub marks as a rate limit (an `x-ratelimit-remaining` of 0, a `retry-after` header, or a message that names the limit) is treated the same way. Any other `403` is a plain `GITHUB_ERROR`. For the nodes listed under **Retries** above, a `502`, `503` or `504` fails with the retryable code `UPSTREAM_UNAVAILABLE` the same way. Provider response bodies are read up to 10 MB, and a Discord or SendGrid error shows at most the first 1 KiB of the provider's reply.
 
 ### Slack
 
@@ -856,11 +858,13 @@ Read an RSS, Atom or JSON Feed into normalized items, with filters, sorting, a r
 
 **Loop over the items:** set a Loop node's Array Field to `items` and its Source Node to this node. A Loop cannot sit inside another Loop.
 
-**Gotcha, Only New is at most once.** Items are marked as seen when this node runs. If a later node fails, those items are not offered again. To retry failed items, leave Only New off and keep your own list with Set Variable and Get Variable.
+**Gotcha, Only New is at most once.** Items are marked as seen when this node runs. If a later node fails, those items are not offered again. To retry failed items, leave Only New off and keep your own list with Set Variable and Get Variable. Runs of one workflow that overlap in the same app or server take turns on the list, so an item is still delivered once. If something else has overwritten the saved list (the workflow variable `__feed_seen__<node id>`) with a value that is not a list of text keys, the node fails with `STATE_ERROR` instead of starting a new list; add a new Feed Parser node to start a fresh one.
 
 **Gotcha, Only New needs a database.** The seen list lives in the workflow database, per node, up to 1000 items (the oldest are dropped first), and is removed with the workflow. Where no database is available, for example `aerini-server serve` without one, the node fails with `PERSIST_UNAVAILABLE` instead of returning every item on every run.
 
 **Gotcha, `summary_html` and `content_html` are raw feed HTML.** Do not put them into Send Email with HTML on, or into a widget, unescaped. `summary` and `content` are plain text with the tags removed.
+
+**Gotcha, only web addresses are kept.** `link`, `image`, `enclosures[].url` and the feed's own `link` keep `http`, `https` and relative addresses. A value with another scheme (`javascript:`, `data:` or `file:`, for example), or one that is not a valid address, is dropped: `link` becomes empty text, `image` becomes `null` and the enclosure is left out. When an entry has several links, the first usable one is used. In `digest`, spaces, parentheses, angle brackets and control characters in a link are percent-encoded. Titles and links are still text chosen by whoever runs the feed, so treat them as untrusted input when you pass them to an AI Prompt.
 
 **Gotcha, encoding.** HTTP Request turns the response into text as UTF-8 before this node sees it, so a feed in another encoding (for example ISO-8859-1) can arrive with replacement characters that this node cannot repair. Feed Parser itself ignores the encoding named in the feed's XML header, because the text is already decoded.
 
