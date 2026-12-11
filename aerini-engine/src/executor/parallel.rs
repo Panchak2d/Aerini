@@ -10,7 +10,41 @@ use crate::error::{EngineError, NodeError};
 use crate::graph::ExecutionGraph;
 use crate::model::{NodeOutput, Workflow};
 
+use super::sequential::failed_result;
 use super::{WorkflowExecutor, WorkflowResult};
+
+// ── Panic isolation ───────────────────────────────────────────────────────────
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_string())
+}
+
+/// Runs `work` and turns a panic inside it into `Err(message)`, so one faulty node
+/// fails like any other node instead of unwinding through the run. The panic message
+/// reaches the run log, which is redacted before it is returned.
+pub(super) async fn catch_panic<F: std::future::Future>(work: F) -> Result<F::Output, String> {
+    use std::task::Poll;
+    let mut work = Box::pin(work);
+    std::future::poll_fn(move |cx| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.as_mut().poll(cx))) {
+            Ok(Poll::Pending)    => Poll::Pending,
+            Ok(Poll::Ready(out)) => Poll::Ready(Ok(out)),
+            Err(payload)         => Poll::Ready(Err(panic_message(payload.as_ref()))),
+        }
+    })
+    .await
+}
+
+pub(super) fn panic_failure(panic_msg: &str) -> NodeOutput {
+    NodeOutput::failure(NodeError::unrecoverable(
+        "NODE_PANIC",
+        format!("Node panicked: {panic_msg}"),
+    ))
+}
 
 // ── Parallel execution types ──────────────────────────────────────────────────
 
@@ -40,47 +74,53 @@ pub(super) struct NodeTaskResult {
 
 // ── Parallel executor ─────────────────────────────────────────────────────────
 
-/// Shared failure-routing logic for the parallel executor.
-///
-/// After a node fails, activates the `on_error` port, falls back to
-/// `find_failure_route`, and returns `(should_abort, Option<failure_result>)`
-/// for the caller to apply. Shared by the four failure-outcome arms below so
-/// this routing logic exists in exactly one place.
-async fn parallel_route_failure(
-    node_id:      &str,
-    err_msg:      String,
-    executor:     &WorkflowExecutor,
-    workflow:     &Workflow,
-    graph:        &ExecutionGraph,
-    active_nodes: &mut HashSet<String>,
-    state:        &crate::context::SharedExecutionState,
-) -> (bool, Option<WorkflowResult>) {
-    let before = active_nodes.len();
-    let (_, drop_warn) = executor.activate_successors(node_id, "on_error", workflow, active_nodes);
-    let on_error_wired = active_nodes.len() > before;
-    if let Some(msg) = drop_warn {
-        state.write().await.log(Some(node_id), crate::context::LogLevel::Error, msg);
+/// Records how nodes that were still running when the run stopped ended, so
+/// their final status is reported instead of staying "running". Waits for every
+/// one of them.
+async fn settle_in_flight(
+    join_set:    &mut tokio::task::JoinSet<NodeTaskResult>,
+    executor:    &WorkflowExecutor,
+    workflow_id: &str,
+    state:       &SharedExecutionState,
+) {
+    while let Some(joined) = join_set.join_next().await {
+        let Ok(task) = joined else { continue };
+        let node_id = task.node_id;
+        let succeeded = {
+            let mut s = state.write().await;
+            match task.outcome {
+                NodeOutcome::Succeeded { output, .. } | NodeOutcome::LoopCompleted { output } => {
+                    s.mark_succeeded(&node_id, output);
+                    true
+                }
+                NodeOutcome::Failed { output, attempts, .. } => {
+                    s.mark_failed(&node_id, output, attempts);
+                    false
+                }
+                NodeOutcome::SchemaFailed { failure, .. } => {
+                    s.mark_failed(&node_id, failure, 1);
+                    false
+                }
+                NodeOutcome::Unregistered { err_msg } => {
+                    s.mark_failed(
+                        &node_id,
+                        NodeOutput::failure(NodeError::unrecoverable("NODE_TYPE_NOT_REGISTERED", err_msg)),
+                        1,
+                    );
+                    false
+                }
+                NodeOutcome::LoopFailed { err_msg } => {
+                    s.mark_failed(
+                        &node_id,
+                        NodeOutput::failure(NodeError::unrecoverable("LOOP_ERROR", err_msg)),
+                        1,
+                    );
+                    false
+                }
+            }
+        };
+        executor.emit_node_status(workflow_id, &node_id, if succeeded { "success" } else { "error" });
     }
-
-    if on_error_wired {
-        return (false, None);
-    }
-
-    if let Some(fallback_id) = executor.find_failure_route(node_id, graph) {
-        active_nodes.insert(fallback_id);
-        return (false, None);
-    }
-
-    let s = state.read().await;
-    (true, Some(WorkflowResult {
-        execution_id:      s.execution_id.clone(),
-        workflow_id:       workflow.id.clone(),
-        success:           false,
-        node_outputs:      (*s.snapshot().node_outputs).clone(),
-        logs:              s.logs.clone(),
-        error:             Some(err_msg),
-        validation_errors: vec![],
-    }))
 }
 
 /// Scheduling state used to decide whether a node may start.
@@ -203,7 +243,9 @@ pub(super) async fn run_inner_parallel(
         }
     }
 
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(executor.config.max_concurrent_nodes));
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(
+        executor.config.max_concurrent_nodes.clamp(1, tokio::sync::Semaphore::MAX_PERMITS),
+    ));
 
     let mut active_nodes: HashSet<String> = graph.entry_nodes.iter().cloned().collect();
     let mut completed:    HashSet<String> = HashSet::new();
@@ -211,20 +253,26 @@ pub(super) async fn run_inner_parallel(
     // Nodes owned by a loop — never independently scheduled by the parallel executor.
     let mut loop_managed: HashSet<String> = HashSet::new();
     let mut join_set: tokio::task::JoinSet<NodeTaskResult> = tokio::task::JoinSet::new();
-    let mut abort = false;
-    let mut failure_result: Option<WorkflowResult> = None;
+    // Message of the first failure that stops the run. Later failures do not replace it.
+    let mut abort_error: Option<String> = None;
 
     loop {
         // Cancel check — highest priority; drains in-flight tasks and returns Err.
-        // Runs before the abort check so a cancelled loop node (which sets abort=true)
-        // is correctly surfaced as ExecutionCancelled, not as a workflow failure.
+        // Runs before the abort check so a cancelled loop node is correctly
+        // surfaced as ExecutionCancelled, not as a workflow failure.
         if executor.config.cancel_token.as_ref().map(|t| t.is_cancelled()).unwrap_or(false) {
-            for id in active_nodes.iter() {
-                if !in_flight.contains(id) && !completed.contains(id) {
-                    executor.emit_node_status(&workflow.id, id, "skipped");
-                }
+            let pending: Vec<String> = active_nodes.iter()
+                .filter(|id| !in_flight.contains(*id) && !completed.contains(*id) && !loop_managed.contains(*id))
+                .cloned()
+                .collect();
+            {
+                let mut s = state.write().await;
+                for id in &pending { s.mark_skipped(id); }
             }
-            while join_set.join_next().await.is_some() {}
+            for id in &pending {
+                executor.emit_node_status(&workflow.id, id, "skipped");
+            }
+            settle_in_flight(&mut join_set, &executor, &workflow.id, &state).await;
             return Err(EngineError::ExecutionCancelled);
         }
 
@@ -302,12 +350,12 @@ pub(super) async fn run_inner_parallel(
             break; // All done — nothing running, nothing left to do.
         }
 
-        if abort && join_set.is_empty() {
+        if abort_error.is_some() && join_set.is_empty() {
             break; // Failure captured; in-flight tasks drained.
         }
 
         // ── 3. Spawn all ready nodes (skip if aborting). ─────────────────────
-        if !abort {
+        if abort_error.is_none() {
             for node_id in ready {
                 let node_def = match node_map.get(node_id.as_str()).copied() {
                     Some(n) => n,
@@ -337,9 +385,12 @@ pub(super) async fn run_inner_parallel(
 
                     join_set.spawn(async move {
                         let _permit = permit;
-                        let result = exec
-                            .execute_loop_node(&nid, &ndef, &wf, &topo, &st)
-                            .await;
+                        let result = match catch_panic(
+                            exec.execute_loop_node(&nid, &ndef, &wf, &topo, &st),
+                        ).await {
+                            Ok(result) => result,
+                            Err(panic_msg) => Err(format!("Loop node panicked: {panic_msg}")),
+                        };
                         match result {
                             Ok(output) => NodeTaskResult {
                                 node_id:         nid,
@@ -389,84 +440,98 @@ pub(super) async fn run_inner_parallel(
 
                 join_set.spawn(async move {
                     let _permit = permit;
+                    let panicked_id = nid.clone();
+                    let work = async move {
+                        let resolved_input = match exec.build_input(&wf, &ndef, &st, None).await {
+                            Ok(input) => input,
+                            Err(failure) => {
+                                let err_msg = failure.error.as_ref().map(|e| e.message.clone()).unwrap_or_default();
+                                return NodeTaskResult {
+                                    node_id:         nid,
+                                    outcome:         NodeOutcome::Failed { output: failure, attempts: 1, err_msg },
+                                    loop_body_nodes: vec![],
+                                };
+                            }
+                        };
 
-                    let resolved_input = match exec.build_input(&wf, &ndef, &st, None).await {
-                        Ok(input) => input,
-                        Err(failure) => {
-                            let err_msg = failure.error.as_ref().map(|e| e.message.clone()).unwrap_or_default();
-                            return NodeTaskResult {
+                        // Schema validation: strict → fail; non-strict → warn and accumulate.
+                        let schema_errors = WorkflowExecutor::validate_node_input(
+                            &ndef.input_schema,
+                            &exec.schema_view(&ndef, &resolved_input),
+                        );
+                        if !schema_errors.is_empty() {
+                            if exec.config.strict_schema_validation {
+                                let reason  = schema_errors.join("; ");
+                                let err_msg = format!(
+                                    "Input schema validation failed for node '{}': {}",
+                                    nid, reason
+                                );
+                                let failure = NodeOutput::failure(
+                                    NodeError::unrecoverable("SCHEMA_VIOLATION", err_msg.clone())
+                                );
+                                return NodeTaskResult {
+                                    node_id:         nid,
+                                    outcome:         NodeOutcome::SchemaFailed { failure, err_msg },
+                                    loop_body_nodes: vec![],
+                                };
+                            } else {
+                                // Collect messages without holding two locks simultaneously.
+                                // Holding a tokio async write lock while blocking on a sync
+                                // mutex would stall the runtime if vacc is ever contended.
+                                let warnings: Vec<String> = {
+                                    let mut s = st.write().await;
+                                    schema_errors.iter().map(|msg| {
+                                        let w = format!("[Schema] node '{}': {}", nid, msg);
+                                        s.log(Some(&nid), LogLevel::Warn, w.clone());
+                                        w
+                                    }).collect()
+                                }; // st write lock released here
+                                vacc.lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .extend(warnings);
+                            }
+                        }
+
+                        st.write().await.mark_running(&nid);
+                        exec.emit_node_status(&wf.id, &nid, "running");
+
+                        let (output, attempts) = exec
+                            .execute_with_retry(node_impl, resolved_input, &ndef, &st)
+                            .await;
+
+                        if output.success {
+                            let taken_port = WorkflowExecutor::resolve_taken_port(&output);
+                            let variable = output.output.as_ref()
+                                .and_then(crate::context::variable_write);
+                            NodeTaskResult {
                                 node_id:         nid,
-                                outcome:         NodeOutcome::Failed { output: failure, attempts: 1, err_msg },
+                                outcome:         NodeOutcome::Succeeded {
+                                    output, taken_port, variable,
+                                },
                                 loop_body_nodes: vec![],
-                            };
+                            }
+                        } else {
+                            let err_msg = output.error.as_ref()
+                                .map(|e| e.message.clone())
+                                .unwrap_or_default();
+                            NodeTaskResult {
+                                node_id:         nid,
+                                outcome:         NodeOutcome::Failed { output, attempts, err_msg },
+                                loop_body_nodes: vec![],
+                            }
                         }
                     };
-
-                    // Schema validation: strict → fail; non-strict → warn and accumulate.
-                    let schema_errors = WorkflowExecutor::validate_node_input(
-                        &ndef.input_schema,
-                        &exec.schema_view(&ndef, &resolved_input),
-                    );
-                    if !schema_errors.is_empty() {
-                        if exec.config.strict_schema_validation {
-                            let reason  = schema_errors.join("; ");
-                            let err_msg = format!(
-                                "Input schema validation failed for node '{}': {}",
-                                nid, reason
-                            );
-                            let failure = NodeOutput::failure(
-                                NodeError::unrecoverable("SCHEMA_VIOLATION", err_msg.clone())
-                            );
-                            return NodeTaskResult {
-                                node_id:         nid,
-                                outcome:         NodeOutcome::SchemaFailed { failure, err_msg },
-                                loop_body_nodes: vec![],
-                            };
-                        } else {
-                            // Collect messages without holding two locks simultaneously.
-                            // Holding a tokio async write lock while blocking on a sync
-                            // mutex would stall the runtime if vacc is ever contended.
-                            let warnings: Vec<String> = {
-                                let mut s = st.write().await;
-                                schema_errors.iter().map(|msg| {
-                                    let w = format!("[Schema] node '{}': {}", nid, msg);
-                                    s.log(Some(&nid), LogLevel::Warn, w.clone());
-                                    w
-                                }).collect()
-                            }; // st write lock released here
-                            vacc.lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .extend(warnings);
-                        }
-                    }
-
-                    st.write().await.mark_running(&nid);
-                    exec.emit_node_status(&wf.id, &nid, "running");
-
-                    let (output, attempts) = exec
-                        .execute_with_retry(node_impl, resolved_input, &ndef, &st)
-                        .await;
-
-                    if output.success {
-                        let taken_port = WorkflowExecutor::resolve_taken_port(&output);
-                        let variable = output.output.as_ref()
-                            .and_then(crate::context::variable_write);
-                        NodeTaskResult {
-                            node_id:         nid,
-                            outcome:         NodeOutcome::Succeeded {
-                                output, taken_port, variable,
+                    match catch_panic(work).await {
+                        Ok(task_result) => task_result,
+                        Err(panic_msg) => NodeTaskResult {
+                            node_id:         panicked_id,
+                            outcome:         NodeOutcome::Failed {
+                                err_msg: format!("Node panicked: {panic_msg}"),
+                                output:  panic_failure(&panic_msg),
+                                attempts: 1,
                             },
                             loop_body_nodes: vec![],
-                        }
-                    } else {
-                        let err_msg = output.error.as_ref()
-                            .map(|e| e.message.clone())
-                            .unwrap_or_default();
-                        NodeTaskResult {
-                            node_id:         nid,
-                            outcome:         NodeOutcome::Failed { output, attempts, err_msg },
-                            loop_body_nodes: vec![],
-                        }
+                        },
                     }
                 });
             }
@@ -536,31 +601,26 @@ pub(super) async fn run_inner_parallel(
                 executor.emit_node_status(&workflow.id, &node_id, "error");
 
                 if is_cancelled {
-                    while join_set.join_next().await.is_some() {}
+                    settle_in_flight(&mut join_set, &executor, &workflow.id, &state).await;
                     return Err(EngineError::ExecutionCancelled);
                 }
 
-                let (should_abort, result) = parallel_route_failure(
-                    &node_id,
-                    format!(
+                if !executor.route_node_failure(&node_id, &workflow, &graph, &mut active_nodes) {
+                    abort_error.get_or_insert_with(|| format!(
                         "Node '{}' failed: {}",
                         node_map.get(node_id.as_str()).map_or(node_id.as_str(), |n| n.name.as_str()),
                         err_msg,
-                    ),
-                    &executor, &workflow, &graph, &mut active_nodes, &state,
-                ).await;
-                if should_abort { abort = true; failure_result = result; }
+                    ));
+                }
             }
 
             NodeOutcome::SchemaFailed { failure, err_msg } => {
                 state.write().await.mark_failed(&node_id, failure, 1);
                 executor.emit_node_status(&workflow.id, &node_id, "error");
 
-                let (should_abort, result) = parallel_route_failure(
-                    &node_id, err_msg,
-                    &executor, &workflow, &graph, &mut active_nodes, &state,
-                ).await;
-                if should_abort { abort = true; failure_result = result; }
+                if !executor.route_node_failure(&node_id, &workflow, &graph, &mut active_nodes) {
+                    abort_error.get_or_insert(err_msg);
+                }
             }
 
             NodeOutcome::Unregistered { err_msg } => {
@@ -570,11 +630,9 @@ pub(super) async fn run_inner_parallel(
                 state.write().await.mark_failed(&node_id, failure, 1);
                 executor.emit_node_status(&workflow.id, &node_id, "error");
 
-                let (should_abort, result) = parallel_route_failure(
-                    &node_id, err_msg,
-                    &executor, &workflow, &graph, &mut active_nodes, &state,
-                ).await;
-                if should_abort { abort = true; failure_result = result; }
+                if !executor.route_node_failure(&node_id, &workflow, &graph, &mut active_nodes) {
+                    abort_error.get_or_insert(err_msg);
+                }
             }
 
             NodeOutcome::LoopCompleted { output } => {
@@ -611,20 +669,17 @@ pub(super) async fn run_inner_parallel(
                 // (matching sequential.rs's equivalent loop-Err handling) fall back
                 // to the token's own state directly.
                 if executor.config.cancel_token.as_ref().map(|t| t.is_cancelled()).unwrap_or(false) {
-                    while join_set.join_next().await.is_some() {}
+                    settle_in_flight(&mut join_set, &executor, &workflow.id, &state).await;
                     return Err(EngineError::ExecutionCancelled);
                 }
 
-                let (should_abort, result) = parallel_route_failure(
-                    &node_id,
-                    format!(
+                if !executor.route_node_failure(&node_id, &workflow, &graph, &mut active_nodes) {
+                    abort_error.get_or_insert_with(|| format!(
                         "Node '{}' failed: {}",
                         node_map.get(node_id.as_str()).map_or(node_id.as_str(), |n| n.name.as_str()),
                         err_msg,
-                    ),
-                    &executor, &workflow, &graph, &mut active_nodes, &state,
-                ).await;
-                if should_abort { abort = true; failure_result = result; }
+                    ));
+                }
             }
         }
     }
@@ -634,22 +689,8 @@ pub(super) async fn run_inner_parallel(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
 
-    if abort {
-        let mut result = failure_result.unwrap_or_else(|| {
-            // Should not reach here: abort=true is always paired with failure_result=Some.
-            let s = state.try_read().map(|s| s.execution_id.clone()).unwrap_or_default();
-            WorkflowResult {
-                execution_id:      s,
-                workflow_id:       workflow.id.clone(),
-                success:           false,
-                node_outputs:      HashMap::new(),
-                logs:              vec![],
-                error:             Some("Workflow aborted — this is a bug, please report it".to_string()),
-                validation_errors: vec![],
-            }
-        });
-        result.validation_errors = validation_errors;
-        return Ok(result);
+    if let Some(error) = abort_error {
+        return Ok(failed_result(&state, &workflow.id, error, validation_errors).await);
     }
 
     let s = state.read().await;
@@ -1335,6 +1376,292 @@ mod tests {
             for id in ["n_dead_a", "n_dead_b", "n_merge"] {
                 assert!(!result.node_outputs.contains_key(id), "parallel={parallel}: {id} ran");
             }
+        }
+    }
+
+    // ── Failure routing, panics and statuses ─────────────────────────────
+
+    struct StatusLog(std::sync::Mutex<Vec<(String, String)>>);
+    impl crate::EventSink for StatusLog {
+        fn emit(&self, event: &str, payload: serde_json::Value) {
+            if event == "node-status" {
+                self.0.lock().unwrap().push((
+                    payload["node_id"].as_str().unwrap_or_default().to_string(),
+                    payload["status"].as_str().unwrap_or_default().to_string(),
+                ));
+            }
+        }
+    }
+
+    impl StatusLog {
+        fn new() -> Arc<Self> { Arc::new(Self(std::sync::Mutex::new(Vec::new()))) }
+        fn statuses_of(&self, node_id: &str) -> Vec<String> {
+            self.0.lock().unwrap().iter()
+                .filter(|(id, _)| id == node_id)
+                .map(|(_, status)| status.clone())
+                .collect()
+        }
+    }
+
+    test_node!(PanicNode, "parallel_panic_test", |_input| {
+        if true { panic!("node exploded"); }
+        NodeOutput::success(serde_json::json!({}))
+    });
+
+    struct CancelRunNode(CancellationToken);
+    #[async_trait::async_trait]
+    impl Node for CancelRunNode {
+        fn type_id(&self)        -> &'static str { "parallel_cancel_run_test" }
+        fn display_name(&self)   -> &'static str { "Cancel Run" }
+        fn node_type(&self)      -> NodeType     { NodeType::Utility }
+        fn version(&self)        -> &'static str { "1.0" }
+        fn input_schema(&self)   -> serde_json::Value { serde_json::json!({}) }
+        fn output_schema(&self)  -> serde_json::Value { serde_json::json!({}) }
+        async fn execute(&self, _: NodeInput) -> NodeOutput {
+            self.0.cancel();
+            NodeOutput::success(serde_json::json!({}))
+        }
+    }
+
+    fn failure_test_registry() -> NodeRegistry {
+        let mut registry = NodeRegistry::new();
+        registry.register(Arc::new(InstantNode));
+        registry.register(Arc::new(FailingNode));
+        registry.register(Arc::new(PanicNode));
+        registry.register(Arc::new(SleepEchoNode));
+        registry.register(Arc::new(SleepFailNode));
+        registry
+    }
+
+    // `n_recover` is wired from `n_ok` and also from the failing node's on_error
+    // port, so the failure's target is already active when the failure happens.
+    #[tokio::test]
+    async fn on_error_target_that_is_already_active_still_recovers_the_run() {
+        for parallel in [false, true] {
+            let executor = WorkflowExecutor::new(Arc::new(failure_test_registry()), Arc::new(NoopCreds))
+                .with_parallel_execution(parallel);
+            let workflow = make_workflow(
+                "wf_shared_on_error_target",
+                vec![
+                    make_node("n_ok",      "parallel_instant_test"),
+                    make_node("n_fail",    "parallel_failing_test"),
+                    make_node("n_recover", "parallel_instant_test"),
+                ],
+                vec![
+                    make_edge("n_ok", "n_fail"),
+                    make_edge("n_ok", "n_recover"),
+                    WorkflowEdge {
+                        to_port: "on_error_input".to_string(),
+                        ..make_port_edge("n_fail", "on_error", "n_recover")
+                    },
+                ],
+                parallel,
+            );
+
+            let result = executor.run(Arc::new(workflow), HashMap::new()).await.unwrap();
+
+            assert!(result.success, "parallel={parallel}: {:?}", result.error);
+            assert!(result.node_outputs.contains_key("n_recover"), "parallel={parallel}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unregistered_node_type_is_a_node_failure_in_both_modes() {
+        for parallel in [false, true] {
+            let executor = WorkflowExecutor::new(Arc::new(failure_test_registry()), Arc::new(NoopCreds))
+                .with_parallel_execution(parallel);
+
+            let unrouted = make_workflow(
+                "wf_unregistered",
+                vec![make_node("n_ok", "parallel_instant_test"), make_node("n_ghost", "no_such_node_type")],
+                vec![make_edge("n_ok", "n_ghost")],
+                parallel,
+            );
+            let result = executor.run(Arc::new(unrouted), HashMap::new()).await
+                .unwrap_or_else(|e| panic!("parallel={parallel}: {e:?}"));
+            assert!(!result.success, "parallel={parallel}");
+            assert!(result.node_outputs.contains_key("n_ok"), "parallel={parallel}");
+            assert!(result.error.unwrap().contains("not registered"), "parallel={parallel}");
+            assert!(!result.logs.is_empty(), "parallel={parallel}");
+
+            let routed = make_workflow(
+                "wf_unregistered_routed",
+                vec![make_node("n_ghost", "no_such_node_type"), make_node("n_recover", "parallel_instant_test")],
+                vec![make_port_edge("n_ghost", "on_error", "n_recover")],
+                parallel,
+            );
+            let result = executor.run(Arc::new(routed), HashMap::new()).await.unwrap();
+            assert!(result.success, "parallel={parallel}: {:?}", result.error);
+            assert!(result.node_outputs.contains_key("n_recover"), "parallel={parallel}");
+        }
+    }
+
+    #[tokio::test]
+    async fn panicking_node_fails_the_node_and_keeps_the_run_result_in_both_modes() {
+        for parallel in [false, true] {
+            let executor = WorkflowExecutor::new(Arc::new(failure_test_registry()), Arc::new(NoopCreds))
+                .with_parallel_execution(parallel);
+            let workflow = make_workflow(
+                "wf_panic",
+                vec![make_node("n_ok", "parallel_instant_test"), make_node("n_boom", "parallel_panic_test")],
+                vec![make_edge("n_ok", "n_boom")],
+                parallel,
+            );
+
+            let result = executor.run(Arc::new(workflow), HashMap::new()).await
+                .unwrap_or_else(|e| panic!("parallel={parallel}: {e:?}"));
+
+            assert!(!result.success, "parallel={parallel}");
+            assert!(result.node_outputs.contains_key("n_ok"), "parallel={parallel}");
+            let error = result.error.unwrap();
+            assert!(error.contains("n_boom") && error.contains("node exploded"), "parallel={parallel}: {error}");
+        }
+    }
+
+    // `n_slow` is still running when `n_fail` aborts the run; its output and the
+    // first failure must both be in the result.
+    #[tokio::test]
+    async fn parallel_failure_result_includes_siblings_that_finish_afterwards_and_names_the_first_failure() {
+        let executor = WorkflowExecutor::new(Arc::new(failure_test_registry()), Arc::new(NoopCreds))
+            .with_parallel_execution(true)
+            .with_max_concurrent_nodes(8);
+        let workflow = make_workflow(
+            "wf_abort_drain",
+            vec![
+                make_node("n_fail",       "parallel_failing_test"),
+                make_node("n_slow",       "parallel_sleep_echo_test"),
+                make_node("n_slow_fail",  "parallel_sleep_fail_test"),
+            ],
+            vec![],
+            true,
+        );
+
+        let result = executor.run(Arc::new(workflow), HashMap::new()).await.unwrap();
+
+        assert!(!result.success);
+        assert!(result.node_outputs.contains_key("n_slow"), "{:?}", result.node_outputs.keys());
+        let error = result.error.unwrap();
+        assert!(error.contains("n_fail") && !error.contains("n_slow_fail"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn parallel_run_accepts_the_largest_concurrency_limit() {
+        let executor = WorkflowExecutor::new(Arc::new(failure_test_registry()), Arc::new(NoopCreds))
+            .with_parallel_execution(true)
+            .with_max_concurrent_nodes(usize::MAX);
+        let workflow = make_workflow(
+            "wf_huge_limit",
+            vec![make_node("n_a", "parallel_instant_test")],
+            vec![],
+            true,
+        );
+
+        let result = executor.run(Arc::new(workflow), HashMap::new()).await.unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+    }
+
+    // A cancel that lands after `n_cancel` finishes: `n_before` and `n_cancel`
+    // already ran and must not be reported skipped; only `n_after` is.
+    #[tokio::test]
+    async fn cancel_reports_only_nodes_that_never_ran_as_skipped() {
+        for parallel in [false, true] {
+            let token = CancellationToken::new();
+            let mut registry = failure_test_registry();
+            registry.register(Arc::new(CancelRunNode(token.clone())));
+            let log = StatusLog::new();
+            let executor = WorkflowExecutor::new(Arc::new(registry), Arc::new(NoopCreds))
+                .with_parallel_execution(parallel)
+                .with_cancel_token(token)
+                .with_event_sink(log.clone());
+            let workflow = make_workflow(
+                "wf_cancel_skips",
+                vec![
+                    make_node("n_before", "parallel_instant_test"),
+                    make_node("n_cancel", "parallel_cancel_run_test"),
+                    make_node("n_after",  "parallel_instant_test"),
+                ],
+                vec![make_edge("n_before", "n_cancel"), make_edge("n_cancel", "n_after")],
+                parallel,
+            );
+
+            let result = executor.run(Arc::new(workflow), HashMap::new()).await;
+
+            assert!(matches!(result, Err(EngineError::ExecutionCancelled)), "parallel={parallel}: {result:?}");
+            assert_eq!(log.statuses_of("n_before"), ["running", "success"], "parallel={parallel}");
+            assert_eq!(log.statuses_of("n_cancel"), ["running", "success"], "parallel={parallel}");
+            assert_eq!(log.statuses_of("n_after"), ["skipped"], "parallel={parallel}");
+        }
+    }
+
+    // Parallel cancel: every node that was running when the cancel arrived must end
+    // as "error", not stay "running".
+    #[tokio::test]
+    async fn parallel_cancel_reports_a_final_status_for_every_node_that_was_running() {
+        let token = CancellationToken::new();
+        let mut registry = failure_test_registry();
+        registry.register(Arc::new(SlowNode));
+        let log = StatusLog::new();
+        let executor = WorkflowExecutor::new(Arc::new(registry), Arc::new(NoopCreds))
+            .with_parallel_execution(true)
+            .with_cancel_token(token.clone())
+            .with_event_sink(log.clone());
+        let workflow = make_workflow(
+            "wf_cancel_running",
+            vec![make_node("n_slow_a", "parallel_slow_test"), make_node("n_slow_b", "parallel_slow_test")],
+            vec![],
+            true,
+        );
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            token.cancel();
+        });
+
+        let result = executor.run(Arc::new(workflow), HashMap::new()).await;
+
+        assert!(matches!(result, Err(EngineError::ExecutionCancelled)), "{result:?}");
+        for id in ["n_slow_a", "n_slow_b"] {
+            assert_eq!(log.statuses_of(id).last().map(String::as_str), Some("error"), "{id}");
+        }
+    }
+
+    // A loop body node that ran must keep its final status once the outer walk
+    // passes it again; a body node of a loop that ran zero times is skipped.
+    #[tokio::test]
+    async fn loop_body_nodes_that_ran_are_not_reported_skipped_afterwards() {
+        use crate::nodes::loop_node::LoopNode;
+        for parallel in [false, true] {
+            let mut registry = failure_test_registry();
+            registry.register(Arc::new(LoopNode));
+            test_node!(SourceNode, "parallel_loop_source_test", |_input| {
+                NodeOutput::success(serde_json::json!({ "items": ["a", "b"] }))
+            });
+            registry.register(Arc::new(SourceNode));
+            let log = StatusLog::new();
+            let executor = WorkflowExecutor::new(Arc::new(registry), Arc::new(NoopCreds))
+                .with_parallel_execution(parallel)
+                .with_event_sink(log.clone());
+            let mut loop_node = make_node("n_loop", "loop");
+            loop_node.config = serde_json::json!({ "array_field": "items", "source_node": "n_source" });
+            let workflow = make_workflow(
+                "wf_loop_statuses",
+                vec![
+                    make_node("n_source", "parallel_loop_source_test"),
+                    loop_node,
+                    make_node("n_body", "parallel_instant_test"),
+                ],
+                vec![
+                    make_edge("n_source", "n_loop"),
+                    make_port_edge("n_loop", "loop_body", "n_body"),
+                ],
+                parallel,
+            );
+
+            let result = executor.run(Arc::new(workflow), HashMap::new()).await.unwrap();
+
+            assert!(result.success, "parallel={parallel}: {:?}", result.error);
+            assert_eq!(log.statuses_of("n_body").last().map(String::as_str), Some("success"), "parallel={parallel}");
+            assert!(!result.logs.iter().any(|l| l.message == "Node 'n_body' skipped"), "parallel={parallel}");
         }
     }
 }

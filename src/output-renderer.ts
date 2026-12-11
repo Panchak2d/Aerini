@@ -421,7 +421,8 @@ function renderOutputNodeResult(out: unknown, name: string): string {
   const obj     = out as Record<string, unknown>;
   const label   = typeof obj?.label === "string" ? obj.label : name;
   const typeStr = typeof obj?.type === "string" ? obj.type : "";
-  const value   = obj?.value ?? obj?.content ?? out;
+  const hasValueKey = typeof out === "object" && out !== null && ("value" in out || "content" in out);
+  const value   = obj?.value ?? obj?.content ?? (hasValueKey ? null : out);
 
   const isJson   = typeof value === "object" && value !== null;
   const isNull   = value === null || value === undefined;
@@ -610,20 +611,21 @@ function previewForNode(typeId: string, out: unknown): string {
 
 function errorSuggestion(message: string, typeId: string): string {
   const m = message.toLowerCase();
+  const has = (word: RegExp): boolean => word.test(m);
 
   if (m.includes("connection refused") || m.includes("failed to connect")) {
     return typeId === NODE_IDS.HTTP_REQUEST
       ? "Check the URL is correct and the server is reachable."
       : "Check the server address and port.";
   }
-  if (m.includes("timeout")) return "The request timed out. Try increasing the timeout in the node config.";
-  if (m.includes("unauthorized") || m.includes("401")) return "Authentication failed. Check your credentials in Credentials.";
-  if (m.includes("forbidden") || m.includes("403")) return "Access denied. Verify your API key has the required permissions.";
-  if (m.includes("not found") || m.includes("404")) return "The requested resource was not found. Check the URL or endpoint path.";
+  if (m.includes("unauthorized") || has(/\b401\b/)) return "Authentication failed. Check your credentials in Credentials.";
+  if (m.includes("forbidden") || has(/\b403\b/)) return "Access denied. Verify your API key has the required permissions.";
+  if (m.includes("not found") || has(/\b404\b/)) return "The requested resource was not found. Check the URL or endpoint path.";
+  if (has(/\btimeout\b/)) return "The request timed out. Try increasing the timeout in the node config.";
   if (m.includes("api key") || m.includes("apikey") || m.includes("api_key")) return "API key missing or invalid. Configure it in Credentials.";
-  if (m.includes("json") || m.includes("parse")) return "The response could not be parsed. Check the input format.";
-  if (m.includes("rate limit") || m.includes("429")) return "Rate limit exceeded. Add a Delay node before this one, or reduce execution frequency.";
-  if (m.includes("smtp") || m.includes("email")) return "Email delivery failed. Check your SMTP credentials in Credentials.";
+  if (has(/\b(json|parse|parsed|parsing)\b/)) return "The response could not be parsed. Check the input format.";
+  if (m.includes("rate limit") || has(/\b429\b/)) return "Rate limit exceeded. Add a Delay node before this one, or reduce execution frequency.";
+  if (has(/\bsmtps?\b/) || (typeId === NODE_IDS.EMAIL_SEND && has(/\bemail\b/))) return "Email delivery failed. Check your SMTP credentials in Credentials.";
   if (m.includes("cannot read properties of undefined") || m.includes("is not defined"))
     return "A node is trying to read a field that doesn't exist in the upstream output. Check your {{ field }} references and make sure the previous node ran successfully.";
   return "";
@@ -634,7 +636,8 @@ function typeLabel(typeId: string): string {
     http_request: "HTTP", ai_prompt: "AI", ai_agent: "AI Agent",
     output: "Output", schedule: "Trigger", webhook: "Webhook",
     manual_trigger: "Trigger", code: "Code", transform: "Transform",
-    if_condition: "Condition", loop: "Loop", send_email: "Email",
+    if_condition: "Condition", loop: "Loop", email_send: "Email",
+    notification: "Notification",
     shell_exec: "Shell", set_variable: "Variable", get_variable: "Variable",
   };
   return labels[typeId] ?? typeId.replace(/_/g, " ");
@@ -679,28 +682,38 @@ export function extractPreview(out: unknown): string {
  * Syntax-highlight a JSON string for HTML display.
  *
  * CALL-ORDER CONTRACT: `json` must be the raw output of `JSON.stringify` —
- * never pre-escaped HTML.  This function calls `escapeHtml` internally as
- * its first step, then applies span-wrapping regexes.  Passing pre-escaped
- * HTML (e.g. a string containing `&amp;` or `&lt;`) will cause double-escaping
- * and corrupt the displayed output.
+ * never pre-escaped HTML.  The tokens are found in the raw text and every
+ * piece of text, tokens and the gaps between them, goes through `escapeHtml`
+ * on its way out.  Passing pre-escaped HTML (e.g. a string containing
+ * `&amp;` or `&lt;`) will cause double-escaping and corrupt the displayed
+ * output.
  *
  * All call sites in this file satisfy this contract because they pass
  * `JSON.stringify(value)` directly.  Do not refactor those call sites to
  * pre-escape without updating this function accordingly.
  */
 export function syntaxHighlight(json: string): string {
-  return escapeHtml(json).replace(
-    /("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?)/g,
-    match => {
-      if (/^"/.test(match))
-        return match.endsWith(":")
-          ? `<span class="json-key">${match}</span>`
-          : `<span class="json-str">${match}</span>`;
-      if (/true|false/.test(match)) return `<span class="json-bool">${match}</span>`;
-      if (/null/.test(match)) return `<span class="json-null">${match}</span>`;
-      return `<span class="json-num">${match}</span>`;
+  const token = /("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?)/g;
+  let html = "";
+  let end = 0;
+  for (const m of json.matchAll(token)) {
+    const match = m[0];
+    const text = escapeHtml(match);
+    html += escapeHtml(json.slice(end, m.index));
+    end = m.index + match.length;
+    if (match.startsWith('"')) {
+      html += match.endsWith(":")
+        ? `<span class="json-key">${text}</span>`
+        : `<span class="json-str">${text}</span>`;
+    } else if (match === "true" || match === "false") {
+      html += `<span class="json-bool">${text}</span>`;
+    } else if (match === "null") {
+      html += `<span class="json-null">${text}</span>`;
+    } else {
+      html += `<span class="json-num">${text}</span>`;
     }
-  );
+  }
+  return html + escapeHtml(json.slice(end));
 }
 
 // Called after any innerHTML assignment that includes copy buttons produced by

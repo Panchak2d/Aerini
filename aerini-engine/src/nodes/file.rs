@@ -10,6 +10,10 @@ use crate::model::{NodeInput, NodeOutput, NodeType};
 use crate::node::Node;
 
 const MAX_READ_BYTES: u64 = 50 * 1024 * 1024;
+/// Raw size whose base64 form is exactly 10 MiB, the most Collect Files and the
+/// other file-moving nodes accept, so a base64 read never succeeds only to fail
+/// at the next node.
+const MAX_BASE64_READ_BYTES: u64 = 10 * 1024 * 1024 / 4 * 3;
 
 pub struct FileNode;
 
@@ -141,7 +145,7 @@ impl Node for FileNode {
                     Ok(e) => e,
                     Err(failure) => return failure,
                 };
-                let bytes = match read_capped(&path).await {
+                let bytes = match read_capped(&path, encoding).await {
                     Ok(b) => b,
                     Err(failure) => return failure,
                 };
@@ -208,20 +212,31 @@ impl Node for FileNode {
                 Err(e) => NodeOutput::failure(NodeError::unrecoverable("DELETE_ERR", e.to_string())),
                 Ok(_)  => NodeOutput::success(json!({ "path": shown, "deleted": true })),
             },
-            "exists" => {
-                let exists = fs::try_exists(&path).await.unwrap_or(false);
-                NodeOutput::success(json!({ "exists": exists, "path": shown }))
-            }
+            "exists" => match fs::try_exists(&path).await {
+                Ok(exists) => NodeOutput::success(json!({ "exists": exists, "path": shown })),
+                Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+                    NodeOutput::success(json!({ "exists": false, "path": shown }))
+                }
+                Err(e) => NodeOutput::failure(NodeError::unrecoverable(
+                    "READ_ERR",
+                    format!("Cannot check whether '{shown}' exists: {e}"),
+                )),
+            },
             _ => NodeOutput::failure(NodeError::unrecoverable("INVALID_OP", format!("Unknown operation: {}", operation))),
         }
     }
 }
 
-/// Reads a regular file of at most `MAX_READ_BYTES`. The stat happens before the
-/// open so a FIFO or device node is refused instead of blocking or streaming
-/// forever, and the read itself is bounded in case the file grows meanwhile.
-async fn read_capped(path: &Path) -> Result<Vec<u8>, NodeOutput> {
+/// Reads a regular file within the size limit for `encoding`. The stat happens
+/// before the open so a FIFO or device node is refused instead of blocking or
+/// streaming forever, and the read itself is bounded in case the file grows
+/// meanwhile.
+async fn read_capped(path: &Path, encoding: Encoding) -> Result<Vec<u8>, NodeOutput> {
     let fail = |code: &str, msg: String| NodeOutput::failure(NodeError::unrecoverable(code, msg));
+    let limit = match encoding {
+        Encoding::Utf8 => MAX_READ_BYTES,
+        Encoding::Base64 => MAX_BASE64_READ_BYTES,
+    };
     let meta = fs::metadata(path).await.map_err(|e| fail("READ_ERR", e.to_string()))?;
     if !meta.is_file() {
         return Err(fail("NOT_A_FILE", "path is not a regular file".to_string()));
@@ -230,23 +245,24 @@ async fn read_capped(path: &Path) -> Result<Vec<u8>, NodeOutput> {
         fail(
             "FILE_TOO_LARGE",
             format!(
-                "File exceeds {}MB read limit ({} bytes). Use a streaming approach for large files.",
-                MAX_READ_BYTES / (1024 * 1024),
+                "File exceeds the {} MiB read limit for {} ({} bytes).",
+                limit as f64 / (1024.0 * 1024.0),
+                if encoding == Encoding::Base64 { "base64" } else { "utf8" },
                 size
             ),
         )
     };
-    if meta.len() > MAX_READ_BYTES {
+    if meta.len() > limit {
         return Err(too_large(meta.len().to_string()));
     }
     let file = fs::File::open(path).await.map_err(|e| fail("READ_ERR", e.to_string()))?;
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(MAX_READ_BYTES + 1)
+    file.take(limit + 1)
         .read_to_end(&mut bytes)
         .await
         .map_err(|e| fail("READ_ERR", e.to_string()))?;
-    if bytes.len() as u64 > MAX_READ_BYTES {
-        return Err(too_large(format!("more than {MAX_READ_BYTES}")));
+    if bytes.len() as u64 > limit {
+        return Err(too_large(format!("more than {limit}")));
     }
     Ok(bytes)
 }
@@ -498,6 +514,38 @@ mod tests {
         std::fs::File::create(&big).unwrap().set_len(MAX_READ_BYTES + 1).unwrap();
         let out = run(json!({ "operation": "read", "path": big.to_str().unwrap() })).await;
         assert_eq!(code(out), "FILE_TOO_LARGE");
+    }
+
+    #[tokio::test]
+    async fn base64_reads_stop_at_a_size_whose_encoding_fits_downstream_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob.bin");
+        let p = path.to_str().unwrap();
+
+        std::fs::File::create(&path).unwrap().set_len(MAX_BASE64_READ_BYTES).unwrap();
+        let at_limit = run(json!({ "operation": "read", "path": p, "encoding": "base64" })).await;
+        let out = at_limit.output.expect("a file at the limit must be read");
+        assert_eq!(out["content"].as_str().unwrap().len(), 10 * 1024 * 1024);
+
+        std::fs::File::create(&path).unwrap().set_len(MAX_BASE64_READ_BYTES + 1).unwrap();
+        let over = run(json!({ "operation": "read", "path": p, "encoding": "base64" })).await;
+        assert_eq!(code(over), "FILE_TOO_LARGE");
+        let as_text = run(json!({ "operation": "read", "path": p })).await;
+        assert!(as_text.success, "text reads keep the larger limit: {:?}", as_text.error);
+    }
+
+    #[tokio::test]
+    async fn exists_reports_a_check_that_failed_instead_of_saying_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("plain.txt");
+        std::fs::write(&file, "x").unwrap();
+
+        let failed = run(json!({ "operation": "exists", "path": "bad\u{0}name" })).await;
+        assert_eq!(code(failed), "READ_ERR");
+
+        let under_a_file = file.join("child");
+        let out = run(json!({ "operation": "exists", "path": under_a_file.to_str().unwrap() })).await;
+        assert_eq!(out.output.expect("a path below a file cannot exist")["exists"], false);
     }
 
     #[tokio::test]

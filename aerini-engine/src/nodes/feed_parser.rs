@@ -3,8 +3,9 @@ use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use feed_rs::model::{Entry, Feed, FeedType, Link, Text};
 use feed_rs::parser;
 use serde_json::{json, Value};
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use crate::db::WorkflowDb;
 use crate::error::NodeError;
@@ -270,9 +271,10 @@ fn decode_entities(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
-        let decoded = tail[1..]
-            .find(';')
-            .filter(|&j| j <= 10)
+        let decoded = tail.as_bytes()[1..]
+            .iter()
+            .take(11)
+            .position(|&b| b == b';')
             .and_then(|j| decode_entity(&tail[1..1 + j]).map(|c| (c, j)));
         match decoded {
             Some((c, j)) => {
@@ -426,23 +428,35 @@ fn is_enclosure(link: &Link, json_feed: bool) -> bool {
         || (json_feed && link.rel.is_none() && link.media_type.is_some())
 }
 
+/// True for an http(s) URL or a relative reference. A URL with any other scheme
+/// (`javascript:`, `data:`, `file:`) or one that does not parse is refused, so a
+/// feed cannot choose the scheme of a link that a later node turns into markup.
+fn is_web_url(raw: &str) -> bool {
+    match url::Url::parse(raw) {
+        Ok(u) => matches!(u.scheme(), "http" | "https"),
+        Err(url::ParseError::RelativeUrlWithoutBase) => true,
+        Err(_) => false,
+    }
+}
+
 fn pick_link(links: &[Link], json_feed: bool) -> String {
+    let web: Vec<&Link> = links.iter().filter(|l| is_web_url(&l.href)).collect();
     let is_main = |l: &Link| {
         l.target.is_none()
             && matches!(l.rel.as_deref(), None | Some("alternate"))
             && !is_enclosure(l, json_feed)
     };
-    links
-        .iter()
+    web.iter()
+        .copied()
         .find(|l| is_main(l))
         .or_else(|| {
-            links.iter().find(|l| {
+            web.iter().copied().find(|l| {
                 l.target.is_none()
                     && !is_enclosure(l, json_feed)
                     && l.rel.as_deref() != Some("self")
             })
         })
-        .or_else(|| links.first())
+        .or_else(|| web.first().copied())
         .map(|l| l.href.clone())
         .unwrap_or_default()
 }
@@ -452,7 +466,7 @@ fn enclosures(entry: &Entry, json_feed: bool) -> Vec<Value> {
     let mut out = Vec::new();
     for media in &entry.media {
         for content in &media.content {
-            if let Some(url) = &content.url {
+            if let Some(url) = content.url.as_ref().filter(|u| is_web_url(u.as_str())) {
                 if seen.insert(url.as_str().to_string()) {
                     out.push(json!({
                         "url":  url.as_str(),
@@ -463,7 +477,7 @@ fn enclosures(entry: &Entry, json_feed: bool) -> Vec<Value> {
             }
         }
     }
-    for link in entry.links.iter().filter(|l| is_enclosure(l, json_feed)) {
+    for link in entry.links.iter().filter(|l| is_enclosure(l, json_feed) && is_web_url(&l.href)) {
         if seen.insert(link.href.clone()) {
             out.push(json!({
                 "url":  link.href,
@@ -478,7 +492,7 @@ fn enclosures(entry: &Entry, json_feed: bool) -> Vec<Value> {
 fn pick_image(entry: &Entry, json_feed: bool) -> Option<String> {
     for media in &entry.media {
         if let Some(thumb) = media.thumbnails.first() {
-            if !thumb.image.uri.is_empty() {
+            if !thumb.image.uri.is_empty() && is_web_url(&thumb.image.uri) {
                 return Some(thumb.image.uri.clone());
             }
         }
@@ -490,7 +504,7 @@ fn pick_image(entry: &Entry, json_feed: bool) -> Option<String> {
                 .as_ref()
                 .is_some_and(|t| t.as_str().starts_with("image/"));
             if is_image {
-                if let Some(url) = &content.url {
+                if let Some(url) = content.url.as_ref().filter(|u| is_web_url(u.as_str())) {
                     return Some(url.as_str().to_string());
                 }
             }
@@ -501,6 +515,7 @@ fn pick_image(entry: &Entry, json_feed: bool) -> Option<String> {
         .iter()
         .find(|l| {
             is_enclosure(l, json_feed)
+                && is_web_url(&l.href)
                 && l.media_type.as_deref().is_some_and(|t| t.starts_with("image/"))
         })
         .map(|l| l.href.clone())
@@ -697,6 +712,22 @@ fn select(mut items: Vec<Item>, opts: &Opts, seen: Option<Vec<String>>) -> Selec
     }
 }
 
+/// Percent-encodes what would end a Markdown link target or start a new line.
+fn escape_link_target(link: &str) -> String {
+    let mut out = String::with_capacity(link.len());
+    for c in link.chars() {
+        if matches!(c, ' ' | '(' | ')' | '<' | '>') || c.is_control() {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn digest(items: &[Item]) -> String {
     items
         .iter()
@@ -713,8 +744,8 @@ fn digest(items: &[Item]) -> String {
             } else {
                 format!(
                     "- [{}]({})",
-                    label.replace('[', "\\[").replace(']', "\\]"),
-                    item.link.replace(' ', "%20").replace('(', "%28").replace(')', "%29")
+                    one_line(label).replace('[', "\\[").replace(']', "\\]"),
+                    escape_link_target(&item.link)
                 )
             }
         })
@@ -756,16 +787,25 @@ async fn load_seen(
     let db = Arc::clone(db);
     let workflow_id = workflow_id.to_string();
     let name = state_name(node_id);
-    match tokio::task::spawn_blocking(move || db.get_variable(&workflow_id, &name)).await {
-        Ok(Ok(Some(Value::Array(keys)))) => Ok(Some(
-            keys.into_iter()
-                .filter_map(|v| match v {
-                    Value::String(s) => Some(s),
-                    _ => None,
-                })
-                .collect(),
-        )),
-        Ok(Ok(_)) => Ok(None),
+    let unreadable = |name: &str| {
+        state_error(format!(
+            "The saved list of seen items for this node (workflow variable '{name}') is not a list of text keys, \
+             so only_new cannot tell which items are new. Something else wrote to that variable. \
+             Add a new Feed Parser node to start a fresh list."
+        ))
+    };
+    let read_name = name.clone();
+    match tokio::task::spawn_blocking(move || db.get_variable(&workflow_id, &read_name)).await {
+        Ok(Ok(None)) => Ok(None),
+        Ok(Ok(Some(Value::Array(keys)))) => keys
+            .into_iter()
+            .map(|v| match v {
+                Value::String(s) => Ok(s),
+                _ => Err(unreadable(&name)),
+            })
+            .collect::<Result<Vec<String>, NodeError>>()
+            .map(Some),
+        Ok(Ok(Some(_))) => Err(unreadable(&name)),
         Ok(Err(e)) => Err(state_error(format!("Could not read the list of seen items: {e}"))),
         Err(e) => Err(state_error(format!("The task reading the list of seen items failed: {e}"))),
     }
@@ -785,6 +825,36 @@ async fn store_seen(
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(state_error(format!("Could not save the list of seen items: {e}"))),
         Err(e) => Err(state_error(format!("The task saving the list of seen items failed: {e}"))),
+    }
+}
+
+/// One lock per node's seen list, so two overlapping runs of a workflow cannot
+/// both read the same list and each return the same items.
+static SEEN_LOCKS: LazyLock<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>> = LazyLock::new(Default::default);
+
+struct SeenLock {
+    key: String,
+    guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl SeenLock {
+    async fn acquire(workflow_id: &str, node_id: &str) -> Self {
+        let key = format!("{workflow_id}\0{node_id}");
+        let lock = {
+            let mut locks = SEEN_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(locks.entry(key.clone()).or_default())
+        };
+        Self { key, guard: Some(lock.lock_owned().await) }
+    }
+}
+
+impl Drop for SeenLock {
+    fn drop(&mut self) {
+        self.guard.take();
+        let mut locks = SEEN_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+        if locks.get(&self.key).is_some_and(|lock| Arc::strong_count(lock) == 1) {
+            locks.remove(&self.key);
+        }
     }
 }
 
@@ -901,6 +971,10 @@ impl Node for FeedParserNode {
         } else {
             None
         };
+        let seen_lock = match &state_db {
+            Some(_) => Some(SeenLock::acquire(&input.workflow_id, &input.node_id).await),
+            None => None,
+        };
         let mut seen: Option<Vec<String>> = None;
         if let Some(db) = &state_db {
             match load_seen(db, &input.workflow_id, &input.node_id).await {
@@ -929,6 +1003,7 @@ impl Node for FeedParserNode {
                 return NodeOutput::failure(e);
             }
         }
+        drop(seen_lock);
 
         let count = items.len();
         let digest_text = digest(&items);
@@ -1185,6 +1260,48 @@ mod tests {
         assert_eq!(out.output.unwrap()["items"][0]["link"], json!("https://example.com/post/1"));
     }
 
+    #[tokio::test]
+    async fn urls_with_a_non_web_scheme_are_dropped_and_web_and_relative_urls_kept() {
+        let rss = r#"<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/"><channel><title>t</title>
+            <link>file:///etc/passwd</link>
+            <item><title>bad</title><link>javascript:alert(1)</link><guid>g1</guid>
+              <enclosure url="data:text/plain,hi" length="1" type="text/plain"/>
+              <media:thumbnail url="javascript:alert(2)"/></item>
+            <item><title>good</title><link>https://example.com/a</link><guid>g2</guid>
+              <enclosure url="https://example.com/a.mp3" length="1" type="audio/mpeg"/></item>
+            <item><title>relative</title><link>/post/3</link><guid>g3</guid></item>
+            </channel></rss>"#;
+        let data = run(json!({ "text": rss, "sort": "feed" })).await.output.unwrap();
+        assert_eq!(data["feed"]["link"], json!(""));
+        let items = data["items"].as_array().unwrap();
+        assert_eq!(items[0]["link"], json!(""));
+        assert_eq!(items[0]["image"], Value::Null);
+        assert_eq!(items[0]["enclosures"], json!([]));
+        assert_eq!(items[1]["link"], json!("https://example.com/a"));
+        assert_eq!(items[1]["enclosures"][0]["url"], json!("https://example.com/a.mp3"));
+        assert_eq!(items[2]["link"], json!("/post/3"));
+    }
+
+    #[tokio::test]
+    async fn an_unsafe_first_link_falls_through_to_the_next_web_link() {
+        let atom = r#"<feed xmlns="http://www.w3.org/2005/Atom"><title>t</title><id>x</id>
+            <entry><title>e</title><id>e1</id><updated>2026-10-30T10:00:00Z</updated>
+              <link rel="alternate" href="javascript:alert(1)"/>
+              <link rel="alternate" href="https://example.org/real"/></entry></feed>"#;
+        let data = run(json!({ "text": atom })).await.output.unwrap();
+        assert_eq!(data["items"][0]["link"], json!("https://example.org/real"));
+    }
+
+    #[test]
+    fn digest_keeps_a_hostile_link_on_one_bullet() {
+        let mut item = fake_item(1);
+        item.title = String::new();
+        item.link = "https://x.test/a\n- [pwned](https://evil.test)<b>".to_string();
+        let out = digest(&[item]);
+        assert_eq!(out.lines().count(), 1, "got: {out}");
+        assert!(out.contains("%0A") && out.contains("%3Cb%3E"), "got: {out}");
+    }
+
     // ── Identity ────────────────────────────────────────────────────────────
 
     #[tokio::test]
@@ -1271,6 +1388,19 @@ mod tests {
         let html = "<style>p{color:red}</style><p>Fish &amp; chips &#8217;s</p><SCRIPT>x()</SCRIPT>\
                     <!-- hidden --><div>Next<br>line</div> 1 &lt; 2 &bogus; a < b";
         assert_eq!(strip_html(html), "Fish & chips ’s\n\nNext\nline\n1 < 2 &bogus; a < b");
+    }
+
+    #[test]
+    fn entity_decoding_looks_only_a_few_bytes_ahead_of_each_ampersand() {
+        let hostile = "&".repeat(4 * 1024 * 1024);
+        let started = std::time::Instant::now();
+        assert_eq!(decode_entities(&hostile), hostile);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
+
+        assert_eq!(
+            decode_entities("a &amp; b &#x10FFFF;&é; &ééééééé; &lt"),
+            "a & b \u{10FFFF}&é; &ééééééé; &lt"
+        );
     }
 
     #[test]
@@ -1424,6 +1554,39 @@ mod tests {
         let out = node.execute(make_input(json!({ "text": RSS, "only_new": true }))).await;
         assert!(!out.success);
         assert_eq!(out.error.unwrap().code, "STATE_ERROR");
+    }
+
+    #[tokio::test]
+    async fn only_new_refuses_a_seen_list_that_something_else_overwrote() {
+        let (_dir, db) = test_db();
+        let name = state_name("feed1");
+        let node = FeedParserNode { db: Some(Arc::clone(&db)) };
+        for bad in [json!({ "a": 1 }), json!("text"), json!(["ok", 7])] {
+            db.set_variable("wf", &name, &bad).unwrap();
+            let out = node.execute(make_input(json!({ "text": RSS, "only_new": true }))).await;
+            assert_eq!(out.error.expect("must fail").code, "STATE_ERROR", "value: {bad}");
+            assert_eq!(db.get_variable("wf", &name).unwrap(), Some(bad), "the value must be left alone");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn overlapping_only_new_runs_do_not_return_the_same_items_twice() {
+        let (_dir, db) = test_db();
+        let node = Arc::new(FeedParserNode { db: Some(db) });
+        let cfg = json!({ "text": RSS, "only_new": true, "on_first_run": "emit" });
+        let runs: Vec<_> = (0..8)
+            .map(|_| {
+                let node = Arc::clone(&node);
+                let cfg = cfg.clone();
+                tokio::spawn(async move { node.execute(make_input(cfg)).await })
+            })
+            .collect();
+        let mut delivered = 0;
+        for run in runs {
+            delivered += run.await.unwrap().output.unwrap()["count"].as_u64().unwrap();
+        }
+        assert_eq!(delivered, 4);
+        assert!(SEEN_LOCKS.lock().unwrap().get("wf\0feed1").is_none(), "an idle lock is dropped");
     }
 
     #[test]

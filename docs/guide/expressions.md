@@ -74,8 +74,8 @@ Wrap a value in a function call to transform it: `{{upper(Fetch Data.output.name
 | `starts_with(text, prefix)` | `true`/`false`. |
 | `ends_with(text, suffix)` | `true`/`false`. |
 | `slice(text, start, end)` | Substring from `start` up to (not including) `end`, by character position. |
-| `replace(text, find, replacement)` | Replaces the first match only. |
-| `replace_all(text, find, replacement)` | Replaces every match. |
+| `replace(text, find, replacement)` | Replaces the first match only. An empty `find` changes nothing and logs a warning. |
+| `replace_all(text, find, replacement)` | Replaces every match. An empty `find` changes nothing and logs a warning. If the result would be larger than 10 MB, it resolves to empty with a warning. |
 | `split(text, separator)` | Returns a JSON array of the pieces. |
 | `join(array, separator)` | Takes a JSON array (as text) and joins its elements with `separator`. |
 | `pad_start(text, length, char)` | Pads on the left to `length` characters using `char`. No-op if already at or past `length`. |
@@ -85,7 +85,7 @@ Wrap a value in a function call to transform it: `{{upper(Fetch Data.output.name
 
 | Function | Notes |
 |---|---|
-| `round(number, decimals)` | `decimals` defaults to 0. |
+| `round(number, decimals)` | `decimals` defaults to 0 and is capped at 15, with a warning above that. |
 | `floor(number)` | |
 | `ceil(number)` | |
 | `abs(number)` | |
@@ -103,7 +103,7 @@ All timestamps are ISO 8601. `now()` and `$run.timestamp` return the same kind o
 | `now()` | Current time. |
 | `format_date(timestamp, format)` | `format` uses `YYYY`, `MM`, `DD`, `HH`, `mm`, `ss` as placeholders, e.g. `format_date($run.timestamp, "YYYY-MM-DD")`. Defaults to `YYYY-MM-DD` if `format` is omitted. |
 | `parse_date(text)` | Parses a date string (ISO 8601, RFC 2822, or plain `YYYY-MM-DD`) into a normalized ISO timestamp. |
-| `add_days(timestamp, n)` | `n` can be negative. |
+| `add_days(timestamp, n)` | `n` can be negative. A result outside the years 0000 to 9999 resolves to empty with a warning, as it does for `add_hours` and `add_minutes`. |
 | `add_hours(timestamp, n)` | |
 | `add_minutes(timestamp, n)` | |
 | `date_diff(timestamp_a, timestamp_b, unit)` | `unit` is `days`, `hours`, `minutes`, or `seconds`. |

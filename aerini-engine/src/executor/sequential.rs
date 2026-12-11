@@ -6,14 +6,62 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::context::{new_shared_state, LogLevel, SharedExecutionState};
-use crate::error::EngineError;
+use crate::error::{EngineError, NodeError};
 use crate::graph::{validate_port_arity, ExecutionGraph};
 use crate::model::{NodeOutput, Workflow};
 
 use super::{WorkflowExecutor, WorkflowResult};
-use super::parallel::run_inner_parallel;
+use super::parallel::{catch_panic, panic_failure, run_inner_parallel};
+
+/// The result of a run that stopped on a node failure with nowhere to route it.
+/// Carries everything recorded so far, including nodes that finished after the failure.
+pub(super) async fn failed_result(
+    state:             &SharedExecutionState,
+    workflow_id:       &str,
+    error:             String,
+    validation_errors: Vec<String>,
+) -> WorkflowResult {
+    let s = state.read().await;
+    WorkflowResult {
+        execution_id: s.execution_id.clone(),
+        workflow_id:  workflow_id.to_string(),
+        success:      false,
+        node_outputs: (*s.snapshot().node_outputs).clone(),
+        logs:         s.logs.clone(),
+        error:        Some(error),
+        validation_errors,
+    }
+}
 
 impl WorkflowExecutor {
+    /// Sends a failed node's run to its `on_error` successors, or to its `on_failure`
+    /// target when it has no `on_error` edge. Returns `false` when the failure has
+    /// nowhere to go and the run must stop. An `on_error` target that is already active
+    /// through another predecessor still counts as wired.
+    pub(super) fn route_node_failure(
+        &self,
+        node_id:      &str,
+        workflow:     &Workflow,
+        graph:        &ExecutionGraph,
+        active_nodes: &mut HashSet<String>,
+    ) -> bool {
+        let mut on_error_wired = false;
+        for edge in workflow.edges.iter().filter(|e| e.from_node == node_id && e.from_port == "on_error") {
+            active_nodes.insert(edge.to_node.clone());
+            on_error_wired = true;
+        }
+        if on_error_wired {
+            return true;
+        }
+        match self.find_failure_route(node_id, graph) {
+            Some(target) => {
+                active_nodes.insert(target);
+                true
+            }
+            None => false,
+        }
+    }
+
     pub(super) async fn run_inner(
         &self,
         workflow: Arc<Workflow>,
@@ -79,42 +127,46 @@ impl WorkflowExecutor {
             }
         }
 
-        for node_id in &graph.topo_order {
-            // Cancel check — runs between every node; skips all remaining active nodes on cancel.
+        for (position, node_id) in graph.topo_order.iter().enumerate() {
+            // Cancel check — runs between every node; skips the active nodes that have not run yet.
             if self.config.cancel_token.as_ref().map(|t| t.is_cancelled()).unwrap_or(false) {
+                let pending: Vec<&String> = graph.topo_order[position..]
+                    .iter()
+                    .filter(|id| active_nodes.contains(*id))
+                    .collect();
                 {
                     let mut s = state.write().await;
-                    for id in &active_nodes { s.mark_skipped(id); }
+                    for id in &pending { s.mark_skipped(id); }
                 }
-                for id in &active_nodes {
+                for id in &pending {
                     self.emit_node_status(&workflow.id, id, "skipped");
                 }
                 return Err(EngineError::ExecutionCancelled);
             }
 
             if !active_nodes.contains(node_id) {
-                state.write().await.mark_skipped(node_id);
-                self.emit_node_status(&workflow.id, node_id, "skipped");
+                // A loop body node already ran inside its loop and keeps that status.
+                let already_ran = state.read().await.node_status(node_id).is_some();
+                if !already_ran {
+                    state.write().await.mark_skipped(node_id);
+                    self.emit_node_status(&workflow.id, node_id, "skipped");
+                }
                 continue;
             }
 
             let node_def = match node_map.get(node_id.as_str()).copied() {
                 Some(n) => n,
                 None => {
-                    let s = state.read().await;
-                    return Ok(WorkflowResult {
-                        execution_id: s.execution_id.clone(),
-                        workflow_id:  workflow.id.clone(),
-                        success:      false,
-                        node_outputs: (*s.snapshot().node_outputs).clone(),
-                        logs:         s.logs.clone(),
-                        error: Some(format!(
+                    return Ok(failed_result(
+                        &state,
+                        &workflow.id,
+                        format!(
                             "Internal error: node '{}' in topo_order but not in workflow nodes \
                              — this is a bug, please report it",
                             node_id
-                        )),
-                        validation_errors: validation_warnings.clone(),
-                    });
+                        ),
+                        validation_warnings,
+                    ).await);
                 }
             };
 
@@ -140,9 +192,12 @@ impl WorkflowExecutor {
             // Loop node: run the full iteration inline so body nodes
             // are not re-visited by the outer topo loop.
             if node_def.node_type_id == "loop" {
-                let loop_result = self
-                    .execute_loop_node(node_id, node_def, &workflow, &graph.topo_order, &state)
-                    .await;
+                let loop_result = match catch_panic(
+                    self.execute_loop_node(node_id, node_def, &workflow, &graph.topo_order, &state),
+                ).await {
+                    Ok(result) => result,
+                    Err(panic_msg) => Err(format!("Loop node panicked: {panic_msg}")),
+                };
                 match loop_result {
                     Ok(done_output) => {
                         state.write().await.mark_succeeded(node_id, done_output);
@@ -175,60 +230,44 @@ impl WorkflowExecutor {
                         state.write().await.mark_failed(node_id, fail_output, 1);
                         self.emit_node_status(&workflow.id, node_id, "error");
 
-                        let before = active_nodes.len();
-                        let (_, _) = self.activate_successors(node_id, "on_error", &workflow, &mut active_nodes);
-                        let on_error_wired = active_nodes.len() > before;
-
-                        if !on_error_wired {
-                            let failure_route = self.find_failure_route(node_id, &graph);
-                            if let Some(ref failure_node_id) = failure_route {
-                                active_nodes.insert(failure_node_id.clone());
-                            } else {
-                                let s = state.read().await;
-                                return Ok(WorkflowResult {
-                                    execution_id: s.execution_id.clone(),
-                                    workflow_id:  workflow.id.clone(),
-                                    success:      false,
-                                    node_outputs: (*s.snapshot().node_outputs).clone(),
-                                    logs:         s.logs.clone(),
-                                    error: Some(format!("Node '{}' failed: {}", node_def.name, err_msg)),
-                                    validation_errors: validation_warnings.clone(),
-                                });
-                            }
+                        if !self.route_node_failure(node_id, &workflow, &graph, &mut active_nodes) {
+                            return Ok(failed_result(
+                                &state,
+                                &workflow.id,
+                                format!("Node '{}' failed: {}", node_def.name, err_msg),
+                                validation_warnings,
+                            ).await);
                         }
                     }
                 }
                 continue;
             }
 
-            let node_impl = self.registry.get(&node_def.node_type_id).ok_or_else(|| {
-                EngineError::NodeTypeNotRegistered { type_id: node_def.node_type_id.clone() }
-            })?;
+            let Some(node_impl) = self.registry.get(&node_def.node_type_id) else {
+                let err_msg = format!("Node type '{}' is not registered", node_def.node_type_id);
+                let failure = NodeOutput::failure(
+                    NodeError::unrecoverable("NODE_TYPE_NOT_REGISTERED", err_msg.clone()),
+                );
+                state.write().await.mark_failed(node_id, failure, 1);
+                self.emit_node_status(&workflow.id, node_id, "error");
+                if !self.route_node_failure(node_id, &workflow, &graph, &mut active_nodes) {
+                    return Ok(failed_result(&state, &workflow.id, err_msg, validation_warnings).await);
+                }
+                continue;
+            };
 
-            let resolved_input = match self.build_input(&workflow, node_def, &state, None).await {
+            let built_input = match catch_panic(self.build_input(&workflow, node_def, &state, None)).await {
+                Ok(result) => result,
+                Err(panic_msg) => Err(panic_failure(&panic_msg)),
+            };
+            let resolved_input = match built_input {
                 Ok(input) => input,
                 Err(failure) => {
                     let err_msg = failure.error.as_ref().map(|e| e.message.clone()).unwrap_or_default();
                     state.write().await.mark_failed(node_id, failure, 1);
                     self.emit_node_status(&workflow.id, node_id, "error");
-                    let before = active_nodes.len();
-                    let (_, _) = self.activate_successors(node_id, "on_error", &workflow, &mut active_nodes);
-                    if active_nodes.len() == before {
-                        let failure_route = self.find_failure_route(node_id, &graph);
-                        if let Some(ref fid) = failure_route {
-                            active_nodes.insert(fid.clone());
-                        } else {
-                            let s = state.read().await;
-                            return Ok(WorkflowResult {
-                                execution_id: s.execution_id.clone(),
-                                workflow_id:  workflow.id.clone(),
-                                success:      false,
-                                node_outputs: (*s.snapshot().node_outputs).clone(),
-                                logs:         s.logs.clone(),
-                                error:        Some(err_msg),
-                                validation_errors: validation_warnings.clone(),
-                            });
-                        }
+                    if !self.route_node_failure(node_id, &workflow, &graph, &mut active_nodes) {
+                        return Ok(failed_result(&state, &workflow.id, err_msg, validation_warnings).await);
                     }
                     continue;
                 }
@@ -252,26 +291,8 @@ impl WorkflowExecutor {
                 state.write().await.mark_failed(node_id, validation_failure, 1);
                 self.emit_node_status(&workflow.id, node_id, "error");
 
-                let before = active_nodes.len();
-                let (_, _) = self.activate_successors(node_id, "on_error", &workflow, &mut active_nodes);
-                let on_error_wired = active_nodes.len() > before;
-
-                if !on_error_wired {
-                    let failure_route = self.find_failure_route(node_id, &graph);
-                    if let Some(ref failure_node_id) = failure_route {
-                        active_nodes.insert(failure_node_id.clone());
-                    } else {
-                        let s = state.read().await;
-                        return Ok(WorkflowResult {
-                            execution_id: s.execution_id.clone(),
-                            workflow_id:  workflow.id.clone(),
-                            success:      false,
-                            node_outputs: (*s.snapshot().node_outputs).clone(),
-                            logs:         s.logs.clone(),
-                            error:        Some(err_msg),
-                            validation_errors: validation_warnings.clone(),
-                        });
-                    }
+                if !self.route_node_failure(node_id, &workflow, &graph, &mut active_nodes) {
+                    return Ok(failed_result(&state, &workflow.id, err_msg, validation_warnings).await);
                 }
                 continue;
             }
@@ -279,9 +300,12 @@ impl WorkflowExecutor {
             state.write().await.mark_running(node_id);
             self.emit_node_status(&workflow.id, node_id, "running");
 
-            let (output, actual_attempts) = self
-                .execute_with_retry(node_impl, resolved_input, node_def, &state)
-                .await;
+            let (output, actual_attempts) = match catch_panic(
+                self.execute_with_retry(node_impl, resolved_input, node_def, &state),
+            ).await {
+                Ok(done) => done,
+                Err(panic_msg) => (panic_failure(&panic_msg), 1),
+            };
 
             if output.success {
                 let taken_port = Self::resolve_taken_port(&output);
@@ -334,26 +358,13 @@ impl WorkflowExecutor {
                     return Err(EngineError::ExecutionCancelled);
                 }
 
-                let before = active_nodes.len();
-                let (_, _) = self.activate_successors(node_id, "on_error", &workflow, &mut active_nodes);
-                let on_error_wired = active_nodes.len() > before;
-
-                if !on_error_wired {
-                    let failure_route = self.find_failure_route(node_id, &graph);
-                    if let Some(ref failure_node_id) = failure_route {
-                        active_nodes.insert(failure_node_id.clone());
-                    } else {
-                        let s = state.read().await;
-                        return Ok(WorkflowResult {
-                            execution_id: s.execution_id.clone(),
-                            workflow_id:  workflow.id.clone(),
-                            success:      false,
-                            node_outputs: (*s.snapshot().node_outputs).clone(),
-                            logs:         s.logs.clone(),
-                            error: Some(format!("Node '{}' failed: {}", node_def.name, err_msg)),
-                            validation_errors: validation_warnings.clone(),
-                        });
-                    }
+                if !self.route_node_failure(node_id, &workflow, &graph, &mut active_nodes) {
+                    return Ok(failed_result(
+                        &state,
+                        &workflow.id,
+                        format!("Node '{}' failed: {}", node_def.name, err_msg),
+                        validation_warnings,
+                    ).await);
                 }
             }
         }
