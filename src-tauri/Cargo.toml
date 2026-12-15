@@ -20,10 +20,6 @@ aerini-engine = { path = "../aerini-engine" }
 tauri              = { version = "2.12", features = ["tray-icon"] }
 tauri-plugin-dialog   = "2.8"
 tauri-plugin-opener   = "2.7"
-# tauri-plugin-fs is used Rust-side only (std::fs in lib.rs commands).
-# No fs:allow-* capabilities are granted in capabilities/default.json — the webview
-# has no filesystem access. Do not add webview fs capabilities without security review.
-tauri-plugin-fs       = "2.6"
 tauri-plugin-autostart = "2.7"
 
 # Async (needed for spawn_blocking wrappers in tauri commands)

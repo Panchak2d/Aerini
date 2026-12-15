@@ -42,10 +42,10 @@ zeroize = "1"
 reqwest = { version = "0.13", features = ["json", "rustls", "query", "form", "multipart"], default-features = false }
 url     = "2"
 
-# Feed Parser node: RSS, Atom and JSON Feed into one model. 3.0.0 is the current stable
-# release on crates.io (not yanked). default-features = false leaves out the optional HTML
-# sanitiser; the node strips markup to plain text itself.
-feed-rs = { version = "3.0.0", default-features = false }
+# Feed Parser node: RSS, Atom and JSON Feed. Exact pin: feed-rs 3.1.0 replaced chrono with jiff and
+# feed_parser.rs does not build against it. default-features = false omits the HTML sanitiser;
+# the node strips markup itself.
+feed-rs = { version = "=3.0.0", default-features = false }
 
 # Webhook node HTTP server (already transitive via reqwest; listed explicitly for clarity)
 hyper          = { version = "1", features = ["server", "client", "http1"] }
@@ -68,13 +68,8 @@ lettre = { version = "0.11.26", default-features = false, features = [
 subtle = "2.6"
 blake3 = "1"
 
-# Plugin signature verification (load-path authenticity/integrity check,
-# plugin_loader::signature). 3.0.0 VERIFIED current stable on crates.io
-# (docs.rs latest tag, 2026-07-06 release, not yanked). default-features =
-# false: the default "fast"/"zeroize" features are signing/precomputed-table
-# performance and secret-key zeroing — irrelevant here, this crate is used
-# verify-only, no SigningKey ever exists in this app. Same convention as
-# src-tauri/Cargo.toml's own ed25519-dalek entry.
+# Plugin signature verification (plugin_loader::signature). Verify-only: the default "fast" and
+# "zeroize" features serve signing, which this app never does. Same convention as src-tauri/Cargo.toml.
 ed25519-dalek = { version = "3.0.0", default-features = false }
 
 # Diagnostics
@@ -86,30 +81,13 @@ chrono    = { version = "0.4", features = ["serde"] }
 thiserror = "2.0"
 once_cell = "1"
 
-# Code node sandbox
-# tempfile: named temp files for the Windows notification XML
-# libc: setrlimit() for Linux resource limits in sandbox mode; killing a
-# command's process group on Unix (nodes::util::kill_tree_on_drop)
+# Named temp files (Windows notification XML)
 tempfile = "3"
 
 # Text to File node — PDF/DOCX export
-# pdf-writer 0.15.0: VERIFIED current stable (2026-06-28, fetched the published
-# .crate's own Cargo.toml from static.crates.io). License MIT OR Apache-2.0.
-# Runtime deps are exactly 4 tiny, long-standing crates: bitflags, itoa, memchr,
-# ryu — no lopdf, no kuchiki, no azul-*, no bincode, no hyphenation.
-#
-# printpdf 0.9.1 (its only published version) hard-pins `lopdf = "0.39.0"`
-# (non-optional — pulled regardless of feature flags), which carries
-# RUSTSEC-2026-0187 (stack overflow via deeply nested PDF *objects*, triggered
-# by lopdf::Document::load parsing an untrusted file). printpdf has no newer
-# release that bumps this, and Cargo's [patch] table can't force a fix in
-# either — a patch must still satisfy the dependent's own version requirement
-# or Cargo silently drops it (rust-lang/cargo#8690), and lopdf 0.42.0 (the
-# fixed version) doesn't satisfy printpdf's `^0.39.0`.
-#
-# pdf-writer is a pure *writer* — it has no PDF parser at all, so it cannot
-# have a "parsing untrusted input" vulnerability class by construction, not
-# just "currently unreachable in our usage."
+# pdf-writer only writes PDFs (no parser). printpdf is avoided: it pins lopdf 0.39, which has
+# RUSTSEC-2026-0187 (stack overflow on deeply nested objects), and a [patch] cannot override a
+# version requirement the dependent does not accept.
 pdf-writer = "0.15.0"
 # Writes the .docx package in nodes/text_to_file.rs; tests/workflow_schema.rs reads the
 # shipped example package. Same features as src-tauri. Production code only writes archives,
@@ -118,7 +96,6 @@ zip = { version = "9.1", default-features = false, features = ["deflate"] }
 
 # Webhook node: RAII port-deregistration guard on all exit paths
 scopeguard = "1"
-
 
 tracking-allocator = "0.4"
 
@@ -129,38 +106,22 @@ schemars = { version = "1.2", optional = true }
 # default-features = false: omits HTTP/TLS resolver — not needed since Aerini schemas are inline.
 jsonschema = { version = "0.58", default-features = false }
 
-# OS keychain integration
-# All five feature flags are safe to list together — each is gated behind
-# platform detection inside the keyring crate itself.
-# apple-native  → macOS Keychain (security-framework)
-# windows-native → Windows Credential Manager (windows-sys)
-# async-secret-service + tokio + crypto-rust → Linux SecretService via zbus,
-# a pure-Rust D-Bus client with no libdbus/pkg-config dependency, required
-# for musl cross-compilation. keyring's own Entry API stays fully
-# synchronous either way — don't swap this back to sync-secret-service,
-# which pulls in dbus-secret-service/libdbus-sys and has no musl path.
+# OS keychain: macOS Keychain, Windows Credential Manager and, on Linux, SecretService over zbus
+# (pure Rust, no libdbus, needed for musl). Keep async-secret-service: sync-secret-service pulls in
+# libdbus-sys and has no musl path.
 keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "tokio", "crypto-rust"] }
 
-# Database node — Postgres + MySQL
-# no default-features: avoids pulling in compile-time query macros (DATABASE_URL not needed).
-# any     — AnyPool runtime URL dispatch
-# postgres — Postgres driver
-# mysql   — MySQL/MariaDB driver
-# runtime-tokio-rustls — tokio executor + rustls TLS (matches existing reqwest choice)
+# Database node: Postgres and MySQL. No default features, so the compile-time query macros (and
+# DATABASE_URL) are not needed; runtime-tokio-rustls matches reqwest's rustls choice.
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "mysql", "runtime-tokio-rustls"] }
 
-# Redis node
-# tokio-comp — async Tokio connection manager (MultiplexedConnection)
+# Redis node: plain redis:// only. No TLS feature is enabled, so rediss:// fails to connect. TLS needs
+# tokio-rustls-comp plus a process-wide rustls CryptoProvider, and this tree links both ring and aws-lc-rs.
 redis = { version = "1.0", features = ["tokio-comp"] }
 
-# S3 / object storage node
-# Uses the AWS-maintained SDK (aws-smithy-runtime → hyper 1.0 directly) —
-# no reqwest dependency, so it can't reintroduce a dual-reqwest tree.
-#
-# Features:
-#   behavior-version-latest  — sets BehaviorVersion::latest() automatically; no explicit call needed
-#   rt-tokio                 — tokio async runtime integration
-#   default-https-client     — modern rustls 0.23 TLS path (avoids RUSTSEC-2026-0099 legacy stack)
+# S3 / object storage node. Uses the AWS SDK (hyper 1.0 directly, no reqwest), so it cannot reintroduce
+# a dual-reqwest tree. default-https-client is the rustls 0.23 path (avoids the legacy TLS stack of
+# RUSTSEC-2026-0099).
 aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
 
 # Direct deps only to build the S3 client for custom (r2/minio) endpoints with a
@@ -170,35 +131,17 @@ aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-ve
 aws-smithy-http-client = { version = "1.4", default-features = false, features = ["rustls-aws-lc"] }
 aws-smithy-runtime-api = "1"
 
-# WASM plugin system
-# component-model feature only on the sync engine — component-model-async
-# is scoped to the dedicated trigger engine below (sync WIT interface for
-# ordinary action plugins).
-# wasmtime-wasi-http adds wasi:http/outgoing-handler support: "p2" backs
-# the sync plugin engine's HTTP linking, "p3" backs the trigger engine's
-# (see plugin_loader/mod.rs's module doc, "Trigger plugins").
+# WASM plugin system. "p2" backs the sync plugin engine (wasi:http outgoing-handler included); "p3"
+# backs the second, async engine that hosts trigger-plugin components (plugin_loader/mod.rs). "p3"
+# does not imply "p2", so both are listed.
 #
-# `wasmtime-wasi`'s "p3" feature gates `wasmtime_wasi::p3` (WASI 0.3 /
-# component-model-async), used by the second, dedicated async Engine that
-# hosts trigger-plugin components (`aerini-node-with-trigger` world). The
-# default (p2, sync) plugin engine is unaffected by this feature. "p2" is
-# listed explicitly because "p3" does not imply it and both linkers register
-# `wasmtime_wasi::p2`.
+# The three wasmtime crates are pinned to an exact version: their p3 surfaces are documented as not
+# semver-compliant, so a caret range could break them in a point release. Bump all three together and
+# re-check plugin_loader/trigger/execute.rs. Wasmtime patches only its two latest releases, so the pin
+# also has to move when the next major ships.
 #
-# All three pinned to an EXACT version (`=x.y.z`) rather than a caret range:
-# both `wasmtime-wasi::p3` and `wasmtime-wasi-http::p3` document themselves as
-# "not compliant with semver and not ready for production use" with no
-# patch-release guarantee even for security fixes. A caret range on a crate
-# with that disclaimer means any future point release can change or break the
-# p3 surfaces this crate depends on with no warning; an exact pin turns the
-# next bump into a deliberate, reviewed upgrade instead of a silent one.
-# Bump only all three together, and re-verify the p3 surfaces this crate
-# depends on (plugin_loader/trigger/execute.rs's trigger-engine linking) before doing so.
-# Wasmtime only patches its two most recent releases (plus periodic LTS
-# lines), so an exact pin also has to be moved forward when the next major ships.
-# wasmtime's default feature set minus `cache`: that feature pulls in the zstd crates, and nothing in
-# this crate configures a module cache. Re-enable it only once the zstd crates it needs have no open
-# RUSTSEC advisories.
+# Default features minus `cache`: it pulls in the zstd crates and nothing here configures a module
+# cache. Re-enable it once those crates have no open RUSTSEC advisories.
 wasmtime           = { version = "=50.0.4", default-features = false, features = [
     "anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser",
 ] }
@@ -214,12 +157,8 @@ rustls        = { version = "0.23", default-features = false, features = ["ring"
 tokio-rustls  = { version = "0.26.4", default-features = false, features = ["ring", "tls12", "logging"] }
 webpki-roots  = "1.0.10"
 
-# Filesystem watching (WIT `fs-watch` import backing, plugin_loader/fs_watch.rs's
-# FsWatchRegistry). Cross-platform: inotify (Linux), FSEvents (macOS),
-# ReadDirectoryChangesW (Windows) — the same crate `cargo watch`,
-# `rust-analyzer`, and `watchexec` use. Latest stable is 8.2.0; `"8"` picks
-# up later 8.x releases automatically — re-run `cargo update -p notify` and
-# confirm MSRV against this workspace's toolchain on a real build machine.
+# Filesystem watching for the WIT `fs-watch` import (plugin_loader/fs_watch.rs): inotify, FSEvents,
+# ReadDirectoryChangesW.
 notify = "8"
 
 # Security: pin rustls-webpki to patched version (RUSTSEC-2026-0098, -0099, -0104, -0382).
@@ -228,6 +167,7 @@ notify = "8"
 rustls-webpki = "0.103.16"
 
 [target.'cfg(unix)'.dependencies]
+# setrlimit() for sandbox resource limits; process-group kill (nodes::util::kill_tree_on_drop)
 libc = "0.2"
 
 # Session-bus queries (session_bus.rs). zbus 6, separate from the zbus 5 copy
@@ -240,11 +180,7 @@ zbus = { version = "6.2", default-features = false, features = ["tokio", "proxy"
 [dev-dependencies]
 tokio = { version = "1.0", features = ["test-util"] }
 serial_test = "4"
-# hooks: Connection::authorizer, used only by
-# nodes::ai_memory::tests::append_fails_cleanly_when_seq_lookup_errors to
-# force get_next_seq's SELECT to fail without a trigger (triggers don't fire
-# on SELECT). Test-only: unified into the dev-profile build alongside the
-# main rusqlite dependency above, does not affect the non-test feature set.
+# hooks: Connection::authorizer, used only by ai_memory tests to force a failing SELECT.
 rusqlite = { version = "0.41", features = ["hooks"] }
 
 [target.'cfg(windows)'.dependencies]

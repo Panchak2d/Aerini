@@ -9,6 +9,68 @@ import { NODE_DESCRIPTION_FALLBACK, firstSentence, isAdvancedNode, isBeginnerNod
 import { displayPortLabel } from "./port-labels";
 
 interface Category { label: string; nodes: NodeDescriptor[] }
+interface Preset { label: string; baseTypeId: string; config: Record<string, unknown> }
+
+const NODE_KINDS: ReadonlySet<string> = new Set(["action", "ai", "logic", "utility"]);
+
+/** The descriptor's category, limited to the known set so it is safe in a class name; anything else is Utility. */
+function nodeKind(desc: NodeDescriptor): NodeDescriptor["node_type"] {
+  return NODE_KINDS.has(desc.node_type) ? desc.node_type : "utility";
+}
+
+const PRESETS: readonly Preset[] = [
+  {
+    label: "Claude (Anthropic)",
+    baseTypeId: NODE_IDS.AI_PROMPT,
+    config: { provider: "anthropic", model: "claude-sonnet-5-5", temperature: 0.7, max_tokens: 2048 },
+  },
+  {
+    label: "GPT (OpenAI)",
+    baseTypeId: NODE_IDS.AI_PROMPT,
+    config: { provider: "openai", model: "gpt-5.6", temperature: 0.7, max_tokens: 2048 },
+  },
+  {
+    label: "Gemini (Google)",
+    baseTypeId: NODE_IDS.AI_PROMPT,
+    config: { provider: "gemini", model: "gemini-3.8-flash", temperature: 0.7, max_tokens: 2048 },
+  },
+  {
+    label: "Ollama (Local)",
+    baseTypeId: NODE_IDS.AI_PROMPT,
+    config: { provider: "auto", model: "llama3", base_url: "http://localhost:11434/v1", temperature: 0.7, max_tokens: 2048 },
+  },
+  {
+    label: "Save to Folder",
+    baseTypeId: NODE_IDS.SAVE_TO_FOLDER,
+    config: { overwrite: true, filename_prefix: "", subfolders: [] },
+  },
+  {
+    label: "Collect Files",
+    baseTypeId: NODE_IDS.COLLECT_FILES,
+    config: { sources: [{ id: "src_1", name: "Source 1", source_expr: "" }] },
+  },
+  {
+    label: "Upload to YouTube",
+    baseTypeId: NODE_IDS.SOCIAL_UPLOAD,
+    config: { platform: "youtube", privacy: "private" },
+  },
+  {
+    label: "Upload to Instagram",
+    baseTypeId: NODE_IDS.SOCIAL_UPLOAD,
+    config: { platform: "instagram" },
+  },
+  {
+    label: "Upload to TikTok",
+    baseTypeId: NODE_IDS.SOCIAL_UPLOAD,
+    config: { platform: "tiktok", privacy: "self_only" },
+  },
+];
+
+/** Hands the canvas a private copy of the preset's name and config for the next placement. */
+function stagePreset(canvas: Canvas, preset: Preset): void {
+  canvas._pendingPresetConfig = JSON.parse(JSON.stringify(preset.config));
+  canvas._pendingPresetName = preset.label;
+}
 
 /** Extra words that find a node whose name does not contain them. */
 const NODE_SEARCH_ALIASES: Readonly<Record<string, string>> = {
@@ -46,22 +108,17 @@ function togglePaletteCategory(header: HTMLElement): void {
   }
 }
 
-const CATEGORY_ORDER = ["trigger", "action", "ai", "logic", "utility", "other"];
+const CATEGORY_ORDER = ["action", "ai", "logic", "utility"];
 
-// Frontend-only sub-grouping of the backend's single "action" node_type,
-// mirroring the trigger check below: node.node_type stays "action" for every
-// node here, only the palette's section header changes. Any action node not
-// listed in INTEGRATION_NODE_IDS/FILES_STORAGE_NODE_IDS/the trigger check
-// falls into "Core Actions" by default, so a new action node with no entry
-// here still gets a home instead of silently disappearing from the palette.
+// The palette splits the backend's single "action" type into sections; an
+// action node listed in none of these falls under "Core Actions".
 const INTEGRATION_NODE_IDS = new Set([
   "slack", "discord", "github", "google_sheets", "notion", "telegram", "stripe", "sendgrid",
 ]);
 const FILES_STORAGE_NODE_IDS = new Set(["file", "save_to_folder", "s3_storage", "social_upload"]);
 const ACTION_SUBHEADER_ORDER = ["Triggers", "Core Actions", "Files & Storage", "Integrations"];
 
-// A descriptor can say it is trigger-capable before the registry holds it
-// (the palette is built from the list it is given), so check both.
+// A descriptor can be trigger-capable before the registry holds it, so check both.
 function isTriggerDescriptor(d: NodeDescriptor): boolean {
   return isTriggerNodeType(d.type_id) || d.trigger_capable === true;
 }
@@ -76,8 +133,7 @@ function actionSubheader(typeId: string): string {
 function buildCategories(nodes: NodeDescriptor[]): Category[] {
   const groups = new Map<string, NodeDescriptor[]>();
   for (const node of nodes) {
-    // A trigger plugin is listed under Triggers whatever node_type it declares.
-    const cat = node.trigger_capable === true ? "action" : (node.node_type ?? "other");
+    const cat = node.trigger_capable === true ? "action" : nodeKind(node);
     if (!groups.has(cat)) groups.set(cat, []);
     groups.get(cat)!.push(node);
   }
@@ -104,7 +160,6 @@ function buildCategories(nodes: NodeDescriptor[]): Category[] {
   return categories;
 }
 
-
 const CAT_NAMES: Record<string, string> = {
   action: "Actions", ai: "AI", logic: "Logic", utility: "Utility",
 };
@@ -114,71 +169,15 @@ export function buildSidebarPalette(
   canvas: Canvas,
   onStatus: (msg: string) => void
 ): void {
-  // Reset category filter on palette rebuild (e.g., workflow switch)
   _activeCategory = "all";
   document.querySelectorAll<HTMLElement>(".cat-chip").forEach(chip => {
     chip.classList.toggle("active", chip.dataset.cat === "all");
   });
   const pal = document.getElementById("node-palette")!;
+  const collapsedLabels = new Set<string | null>(
+    Array.from(pal.querySelectorAll(".palette-category.collapsed .palette-category-label"), l => l.textContent),
+  );
   pal.innerHTML = "";
-
-  const PRESETS: Array<{ label: string; baseTypeId: string; config: Record<string, unknown> }> = [
-    {
-      label: "Claude (Anthropic)",
-      baseTypeId: NODE_IDS.AI_PROMPT,
-      config: { provider: "anthropic", model: "claude-sonnet-5-5", temperature: 0.7, max_tokens: 2048 },
-    },
-    {
-      label: "GPT (OpenAI)",
-      baseTypeId: NODE_IDS.AI_PROMPT,
-      config: { provider: "openai", model: "gpt-5.6", temperature: 0.7, max_tokens: 2048 },
-    },
-    {
-      label: "Gemini (Google)",
-      baseTypeId: NODE_IDS.AI_PROMPT,
-      config: { provider: "gemini", model: "gemini-3.8-flash", temperature: 0.7, max_tokens: 2048 },
-    },
-    {
-      label: "Ollama (Local)",
-      baseTypeId: NODE_IDS.AI_PROMPT,
-      config: { provider: "auto", model: "llama3", base_url: "http://localhost:11434/v1", temperature: 0.7, max_tokens: 2048 },
-    },
-    {
-      label: "DALL-E 3 (OpenAI)",
-      baseTypeId: NODE_IDS.IMAGE_GEN,
-      config: { provider: "dalle3", n: 1, size: "1024x1024", quality: "standard" },
-    },
-    {
-      label: "Imagen 4 (Google)",
-      baseTypeId: NODE_IDS.IMAGE_GEN,
-      config: { provider: "imagen4", n: 1, aspect_ratio: "1:1" },
-    },
-    {
-      label: "Save to Folder",
-      baseTypeId: NODE_IDS.SAVE_TO_FOLDER,
-      config: { overwrite: true, filename_prefix: "", subfolders: [] },
-    },
-    {
-      label: "Collect Files",
-      baseTypeId: NODE_IDS.COLLECT_FILES,
-      config: { sources: [{ id: "src_1", name: "Source 1", source_expr: "" }] },
-    },
-    {
-      label: "Upload to YouTube",
-      baseTypeId: NODE_IDS.SOCIAL_UPLOAD,
-      config: { platform: "youtube", privacy: "private" },
-    },
-    {
-      label: "Upload to Instagram",
-      baseTypeId: NODE_IDS.SOCIAL_UPLOAD,
-      config: { platform: "instagram" },
-    },
-    {
-      label: "Upload to TikTok",
-      baseTypeId: NODE_IDS.SOCIAL_UPLOAD,
-      config: { platform: "tiktok", privacy: "self_only" },
-    },
-  ];
 
   const nodeDescMap = new Map(allNodes.map(n => [n.type_id, n]));
   const hasAnyPreset = PRESETS.some(p => nodeDescMap.has(p.baseTypeId));
@@ -188,15 +187,12 @@ export function buildSidebarPalette(
     for (const preset of PRESETS) {
       const base = nodeDescMap.get(preset.baseTypeId);
       if (!base) continue;
-      const desc: NodeDescriptor = {
-        ...base,
-        display_name: preset.label,
-        type_id: base.type_id,
-      };
+      const desc: NodeDescriptor = { ...base, display_name: preset.label };
+      const kind = nodeKind(base);
       const iconSvg = getIconSvg(base.type_id);
       const iconHtml = iconSvg
-        ? `<span class="palette-icon palette-icon--${base.node_type}">${iconSvg}</span>`
-        : `<span class="palette-dot dot-${base.node_type}"></span>`;
+        ? `<span class="palette-icon palette-icon--${kind}">${iconSvg}</span>`
+        : `<span class="palette-dot dot-${kind}"></span>`;
       const item = document.createElement("div");
       item.className = "palette-item palette-preset";
       item.dataset.search = preset.label.toLowerCase();
@@ -205,19 +201,15 @@ export function buildSidebarPalette(
 
       item.addEventListener("click", () => {
         blurSearch();
-        const node = canvas.placeNode(desc);
-        Object.assign(node.data.config, preset.config);
-        node.data.name = preset.label;
+        stagePreset(canvas, preset);
+        canvas.placeNode(desc);
         onStatus(`Placed ${preset.label} preset — double-click to configure`);
       });
       armDragOnThreshold(item, canvas, () => {
-        const presetDesc = { ...desc };
-        canvas._pendingPresetConfig = preset.config;
-        canvas._pendingPresetName = preset.label;
-        return presetDesc;
+        stagePreset(canvas, preset);
+        return desc;
       });
-      // Preset preview tooltip
-      const tooltipData = { label: preset.label, nodeType: base.node_type, config: preset.config };
+      const tooltipData = { label: preset.label, nodeType: kind, config: preset.config };
       item.addEventListener("mouseenter", (e) => showPresetTooltip(e, tooltipData));
       item.addEventListener("mouseleave", hidePresetTooltip);
       item.addEventListener("mousemove", (e) => repositionTooltip(e));
@@ -233,27 +225,14 @@ export function buildSidebarPalette(
       const item = document.createElement("div");
       item.className = "palette-item";
       item.dataset.search = nodeSearchText(desc);
-      // Trigger identity overlay (filter-facing only) — mirrors Node.ts's
-      // canvas draw() overlay exactly: the trigger check is a plain id set plus the plugin flag,
-      // unrelated to the 4-value NodeType union, so desc.node_type (and
-      // therefore this item's palette-category header) stays untouched —
-      // schedule/webhook/manual_trigger still group under "Actions". Only
-      // the chip-filter attribute and dot color swap to "trigger".
-      const isTrigger = isTriggerDescriptor(desc);
-      const catKey = isTrigger ? "trigger" : desc.node_type;
+      // Triggers keep their category header; only the chip filter and dot colour use "trigger".
+      const catKey = isTriggerDescriptor(desc) ? "trigger" : nodeKind(desc);
       item.dataset.cat = catKey;
-      // Plugins are never in NODE_SVG_INNER (icon-cache.ts is a static,
-      // host-shipped map — a plugin can't add itself to it), so getIconSvg
-      // always misses for them. Plugin nodes render their own declared icon
-      // (wit/node.wit's `metadata.icon`) as the main icon here; plugin
-      // identity itself is carried by the trailing .palette-plugin-tag badge,
-      // not by the icon slot.
+      // Plugins are not in the static icon map, so they draw their own declared icon.
       const iconSvg = desc.is_plugin ? getPluginIconSvg(desc.icon) : getIconSvg(desc.type_id);
       const iconHtml = iconSvg
         ? `<span class="palette-icon palette-icon--${catKey}"${desc.is_plugin ? ' title="Plugin node" data-tooltip="Plugin node"' : ""}>${iconSvg}</span>`
         : `<span class="palette-dot dot-${catKey}"></span>`;
-      // Persistent visible marker, not just the icon's hover tooltip above --
-      // a plugin node otherwise looks identical to a built-in one at a glance.
       const pluginTagHtml = desc.is_plugin ? `<span class="palette-plugin-tag">Plugin</span>` : "";
       const oneLine = firstSentence(resolveDescription(desc));
       const descHtml = oneLine ? `<span class="palette-desc">${escapeHtml(oneLine)}</span>` : "";
@@ -274,6 +253,11 @@ export function buildSidebarPalette(
       pal.appendChild(item);
     }
   }
+
+  pal.querySelectorAll<HTMLElement>(".palette-category").forEach(header => {
+    if (collapsedLabels.has(header.querySelector(".palette-category-label")?.textContent ?? null)) togglePaletteCategory(header);
+  });
+  applyFilters();
 }
 
 function applyFilters(): void {
@@ -372,7 +356,7 @@ function renderPaletteResults(q: string): void {
   }
 
   const grouped: Record<string, NodeDescriptor[]> = {};
-  for (const d of paletteFiltered) (grouped[d.node_type] ??= []).push(d);
+  for (const d of paletteFiltered) (grouped[nodeKind(d)] ??= []).push(d);
 
   let idx = 0;
   for (const [cat, items] of Object.entries(grouped)) {
@@ -387,22 +371,18 @@ function renderPaletteResults(q: string): void {
       row.className = "palette-result";
       if (i === paletteActive) row.classList.add("active");
       row.dataset.idx = String(i);
-      // See the equivalent branch in the main palette-item loop above for
-      // why plugins use getPluginIconSvg here instead of getIconSvg.
-      const iconSvg  = desc.is_plugin ? getPluginIconSvg(desc.icon) : getIconSvg(desc.type_id);
-      const catClass = ["action", "ai", "logic", "utility"].includes(desc.node_type)
-        ? desc.node_type : "utility";
+      const iconSvg = desc.is_plugin ? getPluginIconSvg(desc.icon) : getIconSvg(desc.type_id);
+      const kind = nodeKind(desc);
       const pluginTagHtml = desc.is_plugin ? `<span class="palette-plugin-tag">Plugin</span>` : "";
       row.innerHTML = `
-        <div class="palette-result-icon palette-result-icon--${catClass}"${desc.is_plugin ? ' title="Plugin node" data-tooltip="Plugin node"' : ""}>${iconSvg || "·"}</div>
+        <div class="palette-result-icon palette-result-icon--${kind}"${desc.is_plugin ? ' title="Plugin node" data-tooltip="Plugin node"' : ""}>${iconSvg || "·"}</div>
         <div>
           <div class="palette-result-name">${escapeHtml(desc.display_name)}</div>
-          <div class="palette-result-cat">${escapeHtml(CAT_NAMES[desc.node_type] ?? desc.node_type)}</div>
+          <div class="palette-result-cat">${CAT_NAMES[kind]}</div>
         </div>
         ${pluginTagHtml}
         <kbd class="palette-result-kbd">Enter</kbd>`;
 
-      // In wire-drop mode, dim nodes that cannot receive/give a connection
       const inOutputWireDrop = _canvas?._pendingWireDrop != null;
       const inInputWireDrop  = _canvas?._pendingInputWireDrop != null;
       const inWireDrop = inOutputWireDrop || inInputWireDrop;
@@ -432,55 +412,37 @@ function highlightPalette(): void {
   );
 }
 
+function flashRejectedRow(): void {
+  const row = document.querySelector<HTMLElement>(".palette-result.active");
+  if (!row) return;
+  row.classList.add("palette-result--flash-error");
+  setTimeout(() => row.classList.remove("palette-result--flash-error"), 600);
+}
+
 function insertFromPalette(desc: NodeDescriptor): void {
-  if (!_canvas) return;
-  const overlay = document.getElementById("command-palette-overlay")!;
-  // In wire-drop mode: only allow nodes that have at least one input port
-  if (_canvas._pendingWireDrop) {
-    if (!desc.ports.inputs.length) {
-      // Flash the result red briefly to signal it can't be connected
-      const activeEl = document.querySelector<HTMLElement>(".palette-result.active");
-      if (activeEl) {
-        activeEl.classList.add("palette-result--flash-error");
-        setTimeout(() => activeEl.classList.remove("palette-result--flash-error"), 600);
-      }
-      _canvas._pendingWireDrop = null;
-      return; // Don't place or close
-    }
-    overlay.dispatchEvent(new CustomEvent("wire-drop-pick", { detail: desc }));
+  const canvas = _canvas;
+  if (!canvas) return;
+  const hasIn = desc.ports.inputs.length > 0;
+  const hasOut = desc.ports.outputs.length > 0;
+  const pending = canvas._pendingWireDrop
+    ? { event: "wire-drop-pick", accepts: hasIn }
+    : canvas._pendingInputWireDrop
+    ? { event: "input-wire-drop-pick", accepts: hasOut }
+    : canvas._pendingPlacement
+    ? { event: "place-pick", accepts: canvas._pendingPlacement.onto === null || (hasIn && hasOut) }
+    : null;
+
+  if (!pending) {
+    canvas.placeNode(desc);
+    _onStatus?.(`Placed ${desc.display_name} — double-click to configure`);
     closePalette();
     return;
   }
-  if (_canvas._pendingInputWireDrop) {
-    if (!desc.ports.outputs.length) {
-      const activeEl = document.querySelector<HTMLElement>(".palette-result.active");
-      if (activeEl) {
-        activeEl.classList.add("palette-result--flash-error");
-        setTimeout(() => activeEl.classList.remove("palette-result--flash-error"), 600);
-      }
-      _canvas._pendingInputWireDrop = null;
-      return; // Don't place or close
-    }
-    overlay.dispatchEvent(new CustomEvent("input-wire-drop-pick", { detail: desc }));
-    closePalette();
+  if (!pending.accepts) {
+    flashRejectedRow();
     return;
   }
-  if (_canvas._pendingPlacement) {
-    const needsPorts = _canvas._pendingPlacement.onto !== null;
-    if (needsPorts && (!desc.ports.inputs.length || !desc.ports.outputs.length)) {
-      const activeEl = document.querySelector<HTMLElement>(".palette-result.active");
-      if (activeEl) {
-        activeEl.classList.add("palette-result--flash-error");
-        setTimeout(() => activeEl.classList.remove("palette-result--flash-error"), 600);
-      }
-      return; // Don't place or close
-    }
-    overlay.dispatchEvent(new CustomEvent("place-pick", { detail: desc }));
-    closePalette();
-    return;
-  }
-  _canvas.placeNode(desc);
-  _onStatus?.(`Placed ${desc.display_name} — double-click to configure`);
+  document.getElementById("command-palette-overlay")!.dispatchEvent(new CustomEvent(pending.event, { detail: desc }));
   closePalette();
 }
 
@@ -488,8 +450,7 @@ function insertFromPalette(desc: NodeDescriptor): void {
 
 const CONFIG_LABELS: Record<string, string> = {
   provider: "Provider", model: "Model", temperature: "Temp",
-  max_tokens: "Max tokens", platform: "Platform", n: "Images",
-  size: "Size", quality: "Quality", aspect_ratio: "Aspect",
+  max_tokens: "Max tokens", platform: "Platform",
   base_url: "Base URL", privacy: "Privacy",
 };
 
@@ -498,7 +459,7 @@ function buildConfigLines(config: Record<string, unknown>): string {
   for (const [k, v] of Object.entries(config)) {
     if (v === undefined || v === null || v === "" || Array.isArray(v) || typeof v === "object") continue;
     const label = CONFIG_LABELS[k] ?? k;
-    lines.push(`<div class="tpt-row"><span class="tpt-label">${label}</span><span class="tpt-val" title="${escapeHtml(String(v))}">${escapeHtml(String(v))}</span></div>`);
+    lines.push(`<div class="tpt-row"><span class="tpt-label">${escapeHtml(label)}</span><span class="tpt-val" title="${escapeHtml(String(v))}">${escapeHtml(String(v))}</span></div>`);
     if (lines.length >= 4) break;
   }
   return lines.join("");
@@ -531,28 +492,27 @@ function hidePresetTooltip(): void {
   if (tip) tip.classList.add("hidden");
 }
 
-function repositionTooltip(e: MouseEvent): void {
-  const tip = document.getElementById("template-preview-tooltip");
+function positionBesideSidebar(tipId: string, e: MouseEvent, fallbackWidth: number, fallbackHeight: number): void {
+  const tip = document.getElementById(tipId);
   if (!tip || tip.classList.contains("hidden")) return;
   const sidebar = document.getElementById("sidebar");
-  const sw = sidebar ? sidebar.getBoundingClientRect().right : 300;
-  const tw = tip.offsetWidth || 180;
-  const th = tip.offsetHeight || 80;
-  let left = sw + 8;
-  let top  = e.clientY - th / 2;
-  // Clamp vertically
-  top = Math.max(8, Math.min(top, window.innerHeight - th - 8));
-  // If would overflow right, place left of sidebar
-  if (left + tw > window.innerWidth - 8) left = sw - tw - 8;
+  const sidebarRight = sidebar ? sidebar.getBoundingClientRect().right : 300;
+  const width = tip.offsetWidth || fallbackWidth;
+  const height = tip.offsetHeight || fallbackHeight;
+  const top = Math.max(8, Math.min(e.clientY - height / 2, window.innerHeight - height - 8));
+  let left = sidebarRight + 8;
+  if (left + width > window.innerWidth - 8) left = sidebarRight - width - 8;
   tip.style.left = `${left}px`;
-  tip.style.top  = `${top}px`;
+  tip.style.top = `${top}px`;
 }
 
-// Arms pendingInsert only after the mouse has moved ≥6px from the original
-// mousedown position. This prevents single clicks from triggering a drag.
+function repositionTooltip(e: MouseEvent): void {
+  positionBesideSidebar("template-preview-tooltip", e, 180, 80);
+}
 
 const DRAG_THRESHOLD = 6; // px
 
+/** Arms a drag-to-place only once the pointer has moved DRAG_THRESHOLD px, so a plain click stays a click. */
 function armDragOnThreshold(
   el: HTMLElement,
   canvas: Canvas,
@@ -582,7 +542,6 @@ function armDragOnThreshold(
     };
 
     const onUp = () => {
-      // Mouseup without reaching threshold = click, not drag. Cancel.
       if (!armed) {
         canvas.pendingInsert = null;
         canvas.insertGhost = null;
@@ -616,7 +575,7 @@ function showNodeInfoTooltip(e: MouseEvent, desc: NodeDescriptor): void {
     const tag   = tip.querySelector<HTMLElement>(".nit-plugin-tag");
     const d     = tip.querySelector<HTMLElement>(".nit-desc");
     const ports = tip.querySelector<HTMLElement>(".nit-ports");
-    if (dot)   dot.className   = `nit-dot dot-${desc.node_type}`;
+    if (dot)   dot.className   = `nit-dot dot-${nodeKind(desc)}`;
     if (name)  name.textContent = desc.display_name;
     if (tag)   tag.classList.toggle("hidden", !desc.is_plugin);
     if (d)     d.textContent    = description;
@@ -638,16 +597,5 @@ function hideNodeInfoTooltip(): void {
 }
 
 function repositionNodeInfoTooltip(e: MouseEvent): void {
-  const tip = document.getElementById("node-info-tooltip");
-  if (!tip || tip.classList.contains("hidden")) return;
-  const sidebar = document.getElementById("sidebar");
-  const sw  = sidebar ? sidebar.getBoundingClientRect().right : 300;
-  const tw  = tip.offsetWidth  || 220;
-  const th  = tip.offsetHeight || 100;
-  let left  = sw + 8;
-  let top   = e.clientY - th / 2;
-  top  = Math.max(8, Math.min(top, window.innerHeight - th - 8));
-  if (left + tw > window.innerWidth - 8) left = sw - tw - 8;
-  tip.style.left = `${left}px`;
-  tip.style.top  = `${top}px`;
+  positionBesideSidebar("node-info-tooltip", e, 220, 100);
 }

@@ -617,7 +617,7 @@ Generate images from a text prompt. Cloud providers: GPT Image 1/2 (OpenAI), Nan
 | Field | Label | Notes |
 |---|---|---|
 | `prompt` | Prompt | Required for every provider except `comfyui`, whose text lives in the workflow. |
-| `provider` | Provider | Required; a missing provider fails with `MISSING_PROVIDER` and an unknown one with `UNKNOWN_PROVIDER`, both listing the valid values (it used to default to `gpt_image_1`). `gpt_image_1`, `gpt_image_2`, `flux_pro`, `flux_2_pro`, `imagen4`, `nano_banana`, `dalle3`, `a1111`, `comfyui`. `gpt_image_1` is the recommended cloud default; `a1111`/`comfyui` are for local inference. `imagen4`/`nano_banana` both route to NanoBanana, and `dalle3` is a legacy alias that routes to `gpt_image_1`. |
+| `provider` | Provider | Required; a missing provider fails with `MISSING_PROVIDER` and an unknown one with `UNKNOWN_PROVIDER`, both listing the valid values (it used to default to `gpt_image_1`). `gpt_image_1`, `gpt_image_2`, `flux_pro`, `flux_2_pro`, `imagen4`, `nano_banana`, `dalle3`, `a1111`, `comfyui`. `gpt_image_2` is the recommended cloud default; `a1111`/`comfyui` are for local inference. `gpt_image_1` and `dalle3` are older names that run `gpt-image-2`, because OpenAI shut `gpt-image-1` down on October 23 2026; the log says so, and `source` keeps the name you configured. `imagen4`/`nano_banana` both route to NanoBanana. |
 | `n` | N | Images to generate, 1 to 4. Default 1. GPT Image, NanoBanana and Flux send one request per image, so `n` images take about `n` times as long; Automatic1111 sends one batch. ComfyUI ignores `n` (a log line says so): its workflow decides how many images it saves. |
 | `size` | Size | GPT Image only. `gpt_image_1`: `1024x1024`, `1536x1024`, `1024x1536`, or `auto`. `gpt_image_2`: any width x height divisible by 16, or the same presets. Default `1024x1024`. |
 | `quality` | Quality | GPT Image only. `auto`, `low`, `medium`, `high`. Default `auto`. |
@@ -626,7 +626,7 @@ Generate images from a text prompt. Cloud providers: GPT Image 1/2 (OpenAI), Nan
 | `width` | Width | Flux and Automatic1111. `flux_pro`: 256 to 1440, rounded to the nearest 32. `flux_2_pro`: minimum 64. `a1111`: 64 to 2048, rounded to the nearest 8 (the server would otherwise cut the image down to a multiple of 8); the log says when a size was adjusted. Default 1024 (512 for `a1111`). |
 | `height` | Height | Flux and Automatic1111. Same rules as Width. Default 768 (`flux_pro`), 1024 (`flux_2_pro`) or 512 (`a1111`). |
 | `api_key` | API Key | Resolved from Connections. OpenAI key for GPT Image, Google AI key for NanoBanana, BFL key for Flux. Not used for a1111 or comfyui. |
-| `base_url` | Base URL | Local provider URL, e.g. `http://127.0.0.1:7860` for a1111, `http://127.0.0.1:8188` for comfyui. Can embed credentials: `http://user:pass@host:port`. |
+| `base_url` | Base URL | Local provider URL, e.g. `http://127.0.0.1:7860` for a1111, `http://127.0.0.1:8188` for comfyui. Can embed credentials: `http://user:pass@host:port` (escape special characters in them, for example `@` as `%40`; they are decoded before use). A value that is not an `http` or `https` URL with a host fails with `INVALID_BASE_URL`. The node posts to whatever address this names, including loopback and local-network hosts, so it must come from a source you trust: do not fill it from a webhook body or model output. |
 | `negative_prompt` | Negative Prompt | a1111 only. Things to exclude from the image. |
 | `steps` | Steps | a1111 only. Sampling steps, 1 to 150. Default 20. |
 | `cfg_scale` | Cfg Scale | a1111 only. Classifier-free guidance scale. Default 7.0. |
@@ -635,7 +635,7 @@ Generate images from a text prompt. Cloud providers: GPT Image 1/2 (OpenAI), Nan
 | `timeout_seconds` | Timeout Seconds | a1111 only. HTTP timeout. Raise for large batches or high step counts on slower hardware. Default 300, max 1800 (30 minutes). |
 | `workflow` | Workflow | comfyui only. A workflow exported in ComfyUI API format (Settings → Enable Dev Mode → Save API Format). |
 
-**Ports:** In, plus a "Reference Images" input port for image-to-image providers that accept them. Output: Out.
+**Ports:** In, plus a "Reference Images" input port for image-to-image providers that accept them (GPT Image and Nano Banana; at most 16 images, more fails with `TOO_MANY_REFERENCE_IMAGES` before anything is sent). Output: Out.
 
 **Output:** `files` (generated images as media objects), `count`, `source` (the provider string configured on the node, for example `imagen4` or `nano_banana`).
 
@@ -656,13 +656,21 @@ Generate images from a text prompt. Cloud providers: GPT Image 1/2 (OpenAI), Nan
 | `NO_IMAGE_RETURNED` | Nano Banana | No image came back; the message carries the `finishReason` and anything the model said. |
 | `INSUFFICIENT_QUOTA` | GPT Image | OpenAI credit or spending limit used up. Not retried, unlike a rate limit. |
 | `CONTENT_POLICY_VIOLATION` | GPT Image, Flux | OpenAI `moderation_blocked` or content-policy rejection, or a BFL `Request Moderated` or `Content Moderated` job. Stops the `n` loop. |
-| `RESPONSE_TOO_LARGE` | GPT Image | One image passed the 10 MB response limit and was discarded. Lower **Size** or **Quality**. |
+| `RESPONSE_TOO_LARGE` | GPT Image, Automatic1111, ComfyUI | GPT Image: one image passed the 10 MB response limit and was discarded; lower **Size** or **Quality**. Automatic1111: the reply (every image of the batch, plus the grid) passed 10 MB after the server had generated it all; lower **N**, **Width** or **Height**. ComfyUI: the images of one run together passed 128 MiB; save fewer or smaller images in the workflow. |
+| `TOO_MANY_REFERENCE_IMAGES` | GPT Image, Nano Banana | More than 16 reference images. Nothing is sent. |
+| `INVALID_BASE_URL` | Automatic1111, ComfyUI | **Base URL** is not an `http` or `https` URL with a host (for example `localhost:7860` without `http://`). |
 | `INVALID_REFERENCE_IMAGE` | GPT Image | A reference image is empty or not valid base64. Nothing is sent. |
 | `VALIDATION_ERROR` | ComfyUI | ComfyUI refused the workflow (HTTP 400). The message names the failing nodes and why, for example a missing model file. |
+
+**Flux key:** the BFL key is sent only to the job's polling URL when that is an `https` address on `bfl.ai` or a subdomain (BFL names its global and regional hosts there). Any other polling URL ends the node with `SSRF_BLOCKED` and no key is sent.
 
 **Flux timeout:** after 120 seconds the node fails with `TIMEOUT`. The job is not cancelled and may still finish and be billed; the message holds the job id and polling URL. A ComfyUI `TIMEOUT` (10 minutes), `POLL_FAILED` or `POLL_REJECTED`, and a cancelled run, cancel the job on the ComfyUI server: a running job is interrupted by its `prompt_id`, a queued one is removed from the queue, and the error message says which. If the server's queue cannot be read, nothing is interrupted (an older server may ignore the id and stop someone else's job) and the message says the job may still run. A cancel that races the job's last moments can find it already finished.
 
 **ComfyUI images:** previews (`type: temp`, from a Preview Image node) are skipped when the workflow also saves images; a workflow that only previews still returns them. A failed job reports ComfyUI's own error message and the node that raised it.
+
+**Automatic1111 image type:** the server encodes images as PNG, JPEG or WebP according to its own setting, and the node names each file and sets its `mime_type` from the image bytes (PNG if they are not recognised). A cancelled run or a timeout closes the connection but the server may keep generating: Automatic1111's interrupt call stops whichever job is running, which may be someone else's, so the node never sends it.
+
+**ComfyUI image type:** the file name and `mime_type` also come from the image bytes, then from the extension ComfyUI reported when it is `png`, `jpg`, `jpeg`, `webp` or `gif` (any case), and otherwise are PNG.
 
 **Automatic1111 grid:** with `n` above 1 the server can put a grid image first; it is skipped when the response says where the real images start.
 

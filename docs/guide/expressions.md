@@ -159,6 +159,8 @@ The proposal is checked before you see it: every `{{...}}` reference must be a f
 - **The Database node's `query` field refuses `{{...}}` entirely.** Values get pasted directly into the SQL string, so there's no safe way to sanitize a numeric injection there. Use `?` placeholders in `query` and put the actual values in the `params` field instead. See [Database](nodes.md#database).
 - **Function arguments have a nesting limit of 64 levels**, and a node's config values have a separate structural nesting limit, also 64. Both exist to stop a runaway or malicious `{{...}}` from crashing the engine; past the limit, the expression resolves to empty string with a warning instead. You will not run into either limit through normal use.
 - **Inside a quoted function argument, `\"`, `\'`, and `\\` are unescaped** to a literal `"`, `'`, and `\`. So `{{upper("say \"hi\"")}}` resolves to `SAY "HI"`, not `SAY \"HI\"`.
+- **A `}}` inside a quoted function argument does not end the expression.** `{{replace(Fetch Data.output.text, "}}", "")}}` removes every `}}` from the text.
+- **Text right after a function call or an `[n]` index is an error.** `{{upper(name) extra}}`, `{{first(List.output.items).name}}` and `{{List.output.items[0]abc}}` resolve to an empty string and a warning, not to the part before the extra text.
 
 ## What's next
 

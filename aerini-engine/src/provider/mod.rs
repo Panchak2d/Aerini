@@ -3,10 +3,7 @@ use std::sync::OnceLock;
 
 mod records;
 
-// ── Types ─────────────────────────────────────────────────────────────────────
-
-/// What an AI provider can do. Used by callers that need to filter providers
-/// by capability (e.g. listing image-gen providers in the UI).
+/// What an AI provider can do, for callers that filter providers by capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Capability {
     TextGen,
@@ -16,13 +13,9 @@ pub enum Capability {
 
 /// How a provider authenticates API requests.
 ///
-/// - `BearerToken` — `Authorization: Bearer <key>` (OpenAI, GPT Image 1/2)
-/// - `HeaderKey(h)` — `<h>: <key>` (Anthropic: x-api-key; Gemini: x-goog-api-key; BFL: x-key)
-/// - `BasicAuth`    — HTTP Basic auth; handled directly in the node function (A1111)
-/// - `None`         — no auth header (ComfyUI local)
-///
-/// `apply_auth` handles `BearerToken` and `HeaderKey` only.
-/// `BasicAuth` and `None` are no-ops in `apply_auth`; the node function handles them.
+/// `apply_auth` handles `BearerToken` (`Authorization: Bearer <key>`) and
+/// `HeaderKey(h)` (`<h>: <key>`). `BasicAuth` (A1111) and `None` (ComfyUI) are
+/// handled by the node function.
 #[derive(Debug)]
 pub enum AuthStyle {
     BearerToken,
@@ -43,8 +36,6 @@ pub struct ProviderRecord {
     pub extra_headers: &'static [(&'static str, &'static str)],
 }
 
-// ── Registry ──────────────────────────────────────────────────────────────────
-
 pub struct ProviderRegistry {
     providers: HashMap<&'static str, ProviderRecord>,
 }
@@ -52,7 +43,7 @@ pub struct ProviderRegistry {
 static REGISTRY: OnceLock<ProviderRegistry> = OnceLock::new();
 
 impl ProviderRegistry {
-    /// Returns the process-wide singleton registry, initialising it on first call.
+    /// Returns the process-wide registry, initialising it on first call.
     pub fn global() -> &'static ProviderRegistry {
         REGISTRY.get_or_init(|| ProviderRegistry {
             providers: records::built_in(),
@@ -64,30 +55,26 @@ impl ProviderRegistry {
         self.providers.get(id)
     }
 
-    /// Apply the provider's auth style to a `RequestBuilder`.
+    /// Apply the provider's auth style to a `RequestBuilder`, then its `extra_headers`.
     ///
-    /// - `BearerToken` — adds `Authorization: Bearer <api_key>` (skipped if `api_key` is empty)
-    /// - `HeaderKey(h)` — adds `<h>: <api_key>` unconditionally
-    /// - `BasicAuth` / `None` — no-op; auth is handled by the calling node function
-    ///
-    /// Always appends `extra_headers` (e.g. `anthropic-version`) after auth.
+    /// `BearerToken` and `HeaderKey` add their header only when `api_key` is non-empty,
+    /// marked sensitive so `Debug` output and HTTP/2 header compression do not expose it.
+    /// `BasicAuth` and `None` add nothing.
     pub fn apply_auth(
         record: &ProviderRecord,
         mut builder: reqwest::RequestBuilder,
         api_key: &str,
     ) -> reqwest::RequestBuilder {
-        match &record.auth_style {
-            AuthStyle::BearerToken => {
-                if !api_key.is_empty() {
-                    builder = builder.header("Authorization", format!("Bearer {}", api_key));
+        if !api_key.is_empty() {
+            match &record.auth_style {
+                AuthStyle::BearerToken => {
+                    builder = sensitive_header(builder, "Authorization", &format!("Bearer {}", api_key));
                 }
-            }
-            AuthStyle::HeaderKey(header_name) => {
-                if !api_key.is_empty() {
-                    builder = builder.header(*header_name, api_key);
+                AuthStyle::HeaderKey(header_name) => {
+                    builder = sensitive_header(builder, header_name, api_key);
                 }
+                AuthStyle::BasicAuth | AuthStyle::None => {}
             }
-            AuthStyle::BasicAuth | AuthStyle::None => {}
         }
         for (name, value) in record.extra_headers {
             builder = builder.header(*name, *value);
@@ -95,70 +82,40 @@ impl ProviderRegistry {
         builder
     }
 
-    /// Detect provider id from `base_url` for `provider = "auto"` in AI nodes.
+    /// Detect the provider id from `base_url` for `provider = "auto"`.
     ///
-    /// Returns one of `"anthropic"`, `"gemini"`, `"local"`, or `"openai"` (default).
+    /// Returns `"local"` for the host `localhost` or an IP literal that
+    /// `check_ssrf_ip` rejects under `SsrfPolicy::Strict`, `"anthropic"` or
+    /// `"gemini"` when the host is (a subdomain of) their API domain, and
+    /// `"openai"` otherwise. Only the host is inspected, never the path or query.
     ///
-    /// `"local"` is returned for the literal hostname `"localhost"`
-    /// (case-insensitive) or any IP literal `check_ssrf_ip` rejects under
-    /// `SsrfPolicy::Strict` — loopback and RFC 1918 primarily, but also
-    /// link-local and the other always-blocked ranges it checks — the same
-    /// definition of "local" the SSRF layer already uses everywhere else.
-    /// This is a cosmetic label only; it does not gate network access on
-    /// its own.
-    ///
-    /// No DNS resolution is performed — this function must stay synchronous,
-    /// since it runs before the async SSRF check in both AI node files. A
-    /// hostname that needs DNS to resolve to a local address (e.g.
-    /// `myollama.local`) is not detected here and falls through to `"openai"`.
+    /// No DNS lookup is done: this runs synchronously before the async SSRF
+    /// check, so a name like `myollama.local` is not detected as local.
     pub fn detect_from_url(base_url: &str) -> &'static str {
-        if let Ok(parsed) = url::Url::parse(base_url) {
-            match parsed.host() {
-                Some(url::Host::Domain(d)) if d.eq_ignore_ascii_case("localhost") => return "local",
-                Some(url::Host::Ipv4(ip))
-                    if crate::nodes::util::check_ssrf_ip(
-                        std::net::IpAddr::V4(ip),
-                        crate::nodes::util::SsrfPolicy::Strict,
-                    ).is_err() =>
-                {
-                    return "local";
-                }
-                Some(url::Host::Ipv6(ip))
-                    if crate::nodes::util::check_ssrf_ip(
-                        std::net::IpAddr::V6(ip),
-                        crate::nodes::util::SsrfPolicy::Strict,
-                    ).is_err() =>
-                {
-                    return "local";
-                }
-                _ => {}
-            }
-        }
-
-        let url = base_url.to_lowercase();
-        if url.contains("anthropic.com") {
-            "anthropic"
-        } else if url.contains("googleapis.com") || url.contains("generativelanguage") {
-            "gemini"
-        } else {
-            "openai"
+        let parsed = url::Url::parse(base_url)
+            .or_else(|_| url::Url::parse(&format!("https://{}", base_url.trim())))
+            .ok();
+        match parsed.as_ref().and_then(|u| u.host()) {
+            Some(url::Host::Domain(d)) => classify_domain(&d.to_ascii_lowercase()),
+            Some(url::Host::Ipv4(ip)) => classify_ip(std::net::IpAddr::V4(ip)),
+            Some(url::Host::Ipv6(ip)) => classify_ip(std::net::IpAddr::V6(ip)),
+            None => "openai",
         }
     }
 
     /// Resolve the effective base URL for a provider.
     ///
-    /// Resolution order:
-    ///   1. `user_url` — returned (trailing slashes stripped) if non-empty.
-    ///   2. `ProviderRecord.default_base_url` — used when `user_url` is empty.
-    ///   3. `"https://api.openai.com/v1"` — safety fallback for unregistered ids.
+    /// A non-blank `user_url` wins, with surrounding whitespace and trailing slashes
+    /// removed. Otherwise the record's `default_base_url` is used (empty for
+    /// `local`, `a1111` and `comfyui`, which have no cloud default), and ids
+    /// that are not registered fall back to the OpenAI URL.
     ///
-    /// when `provider_id == "anthropic"`, a trailing `"/v1"`
-    /// is stripped from the resolved URL. Anthropic API paths already include
-    /// `"/v1"` (e.g. `"/v1/messages"`), so a user-supplied URL ending in `"/v1"`
-    /// would otherwise produce the doubled path `"/v1/v1/messages"`.
+    /// For `anthropic` a trailing `/v1` is also removed, because its API paths
+    /// already start with `/v1` (`/v1/messages`).
     pub fn resolve_base_url(provider_id: &str, user_url: &str) -> String {
-        let raw = if !user_url.trim().is_empty() {
-            user_url.trim_end_matches('/').to_string()
+        let user_url = user_url.trim().trim_end_matches('/');
+        let raw = if !user_url.is_empty() {
+            user_url.to_string()
         } else {
             Self::global()
                 .get(provider_id)
@@ -173,61 +130,99 @@ impl ProviderRegistry {
     }
 }
 
-// ── Shared AI HTTP client ─────────────────────────────────────────────────────
+fn sensitive_header(builder: reqwest::RequestBuilder, name: &'static str, value: &str) -> reqwest::RequestBuilder {
+    match reqwest::header::HeaderValue::from_str(value) {
+        Ok(mut v) => {
+            v.set_sensitive(true);
+            builder.header(name, v)
+        }
+        Err(_) => builder.header(name, value),
+    }
+}
+
+fn is_domain_or_subdomain(host: &str, domain: &str) -> bool {
+    host == domain || host.strip_suffix(domain).is_some_and(|p| p.ends_with('.'))
+}
+
+fn classify_domain(host: &str) -> &'static str {
+    if host == "localhost" {
+        "local"
+    } else if is_domain_or_subdomain(host, "anthropic.com") {
+        "anthropic"
+    } else if is_domain_or_subdomain(host, "googleapis.com") || host.contains("generativelanguage") {
+        "gemini"
+    } else {
+        "openai"
+    }
+}
+
+fn classify_ip(ip: std::net::IpAddr) -> &'static str {
+    if crate::nodes::util::check_ssrf_ip(ip, crate::nodes::util::SsrfPolicy::Strict).is_err() {
+        "local"
+    } else {
+        "openai"
+    }
+}
 
 static SHARED_AI_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static SHARED_REMOTE_AI_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
+fn build_ai_client(policy: crate::nodes::util::SsrfPolicy) -> reqwest::Client {
+    crate::nodes::util::guarded_client_builder(policy)
+        .timeout(std::time::Duration::from_secs(120))
+        .pool_max_idle_per_host(20)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("AI HTTP client init failed")
+}
+
 /// Process-wide HTTP client shared by all AI nodes.
 ///
-/// Consolidates `AI_CLIENT` (ai_prompt), `AGENT_CLIENT` (ai_agent), and
-/// `IMAGE_CLIENT` (image_gen) into one pool.
-///
-/// Settings chosen to satisfy all three prior clients:
-///   - timeout: 120 s (consistent across all three)
-///   - pool_max_idle_per_host: 20 (highest of the three; ai_agent reuses most)
-///   - redirects: disabled — a redirect to another host would skip the
-///     checks made on the configured `base_url`
-///   - connections are filtered against the `AllowLocal` SSRF policy at
-///     connect time: loopback and private ranges stay reachable for local
-///     model servers, everything `AllowLocal` always blocks (link-local,
-///     cloud metadata, shared address space) is refused even if a hostname
-///     resolves there after the pre-check
+/// 120 s timeout (`gen_a1111` overrides it per request), no redirects (a redirect
+/// to another host would skip the checks made on the configured `base_url`), and
+/// connections filtered against the `AllowLocal` SSRF policy at connect time:
+/// loopback and private ranges stay reachable for local model servers, while
+/// link-local, cloud-metadata and shared address space are refused even when a
+/// hostname resolves there after the pre-check.
 ///
 /// Use [`shared_remote_ai_client`] for cloud-only providers.
 ///
-/// `gen_a1111` overrides the 120 s timeout per-request via
-/// `RequestBuilder::timeout()`, which supersedes the client-level timeout.
+/// Panics if the TLS backend cannot initialise; a node panic fails only that node.
 pub fn shared_ai_client() -> reqwest::Client {
-    SHARED_AI_CLIENT.get_or_init(|| {
-        crate::nodes::util::guarded_client_builder(crate::nodes::util::SsrfPolicy::AllowLocal)
-            .timeout(std::time::Duration::from_secs(120))
-            .pool_max_idle_per_host(20)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("shared AI HTTP client init failed")
-    }).clone()
+    SHARED_AI_CLIENT
+        .get_or_init(|| build_ai_client(crate::nodes::util::SsrfPolicy::AllowLocal))
+        .clone()
 }
 
-/// Same settings as [`shared_ai_client`] but connections are filtered against
-/// the `Strict` SSRF policy: for cloud image providers, whose endpoints and
-/// downloaded result URLs must never be a loopback or private address.
+/// Same as [`shared_ai_client`] but filtered against the `Strict` SSRF policy,
+/// for cloud image providers whose endpoints and result URLs must never be a
+/// loopback or private address.
 pub fn shared_remote_ai_client() -> reqwest::Client {
-    SHARED_REMOTE_AI_CLIENT.get_or_init(|| {
-        crate::nodes::util::guarded_client_builder(crate::nodes::util::SsrfPolicy::Strict)
-            .timeout(std::time::Duration::from_secs(120))
-            .pool_max_idle_per_host(20)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("shared remote AI HTTP client init failed")
-    }).clone()
+    SHARED_REMOTE_AI_CLIENT
+        .get_or_init(|| build_ai_client(crate::nodes::util::SsrfPolicy::Strict))
+        .clone()
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn record(auth_style: AuthStyle, extra_headers: &'static [(&'static str, &'static str)]) -> ProviderRecord {
+        ProviderRecord {
+            id: "test",
+            display_name: "Test",
+            capabilities: &[Capability::TextGen],
+            default_base_url: "",
+            auth_style,
+            requires_key: false,
+            extra_headers,
+        }
+    }
+
+    fn authed(record: &ProviderRecord, key: &str) -> reqwest::Request {
+        let builder = reqwest::Client::new().get("https://example.com");
+        ProviderRegistry::apply_auth(record, builder, key).build().unwrap()
+    }
 
     #[test]
     fn global_returns_same_instance() {
@@ -253,17 +248,14 @@ mod tests {
 
     #[test]
     fn auto_is_not_a_registered_provider() {
-        // "auto" is a meta-value resolved by callers via detect_from_url()
-        // *before* hitting the registry (see the ai_prompt and ai_agent nodes).
-        // It must never be a real ProviderRecord, or a caller that forgets
-        // to pre-resolve it would silently fall through to default behavior
-        // instead of failing loudly.
         assert!(ProviderRegistry::global().get("auto").is_none());
     }
 
     #[test]
     fn detect_from_url_anthropic() {
         assert_eq!(ProviderRegistry::detect_from_url("https://api.anthropic.com"), "anthropic");
+        assert_eq!(ProviderRegistry::detect_from_url("https://eu.api.anthropic.com/v1"), "anthropic");
+        assert_eq!(ProviderRegistry::detect_from_url("api.anthropic.com/v1"), "anthropic");
     }
 
     #[test]
@@ -279,17 +271,25 @@ mod tests {
     }
 
     #[test]
+    fn detect_from_url_ignores_provider_names_outside_the_host() {
+        for url in [
+            "https://proxy.example/anthropic.com",
+            "https://proxy.example/v1?upstream=googleapis.com",
+            "https://user:pw@proxy.example/generativelanguage",
+            "https://notanthropic.com",
+        ] {
+            assert_eq!(ProviderRegistry::detect_from_url(url), "openai", "{}", url);
+        }
+    }
+
+    #[test]
     fn detect_from_url_domain_needing_dns_stays_openai() {
-        // Documented limitation: detect_from_url does no DNS resolution, so a
-        // hostname that would only resolve to a local address at connect time
-        // is not detected here.
         assert_eq!(ProviderRegistry::detect_from_url("http://myollama.local:11434"), "openai");
     }
 
     #[test]
     fn detect_from_url_local_for_localhost_hostname_any_case() {
         assert_eq!(ProviderRegistry::detect_from_url("http://localhost:11434"), "local");
-        assert_eq!(ProviderRegistry::detect_from_url("http://LOCALHOST:11434"), "local");
         assert_eq!(ProviderRegistry::detect_from_url("http://LocalHost:11434"), "local");
     }
 
@@ -309,114 +309,37 @@ mod tests {
     }
 
     #[test]
-    fn apply_auth_bearer_adds_header() {
-        let record = ProviderRecord {
-            id: "test",
-            display_name: "Test",
-            capabilities: &[Capability::TextGen],
-            default_base_url: "",
-            auth_style: AuthStyle::BearerToken,
-            requires_key: true,
-            extra_headers: &[],
-        };
-        // Can't easily inspect headers without sending, so just confirm it doesn't panic
-        let client = reqwest::Client::new();
-        let builder = client.get("https://example.com");
-        let _ = ProviderRegistry::apply_auth(&record, builder, "sk-test");
+    fn apply_auth_sends_the_key_as_a_sensitive_header() {
+        let bearer = authed(&record(AuthStyle::BearerToken, &[]), "sk-test");
+        let value = bearer.headers().get("authorization").unwrap();
+        assert_eq!(value.to_str().unwrap(), "Bearer sk-test");
+        assert!(value.is_sensitive());
+
+        let keyed = authed(&record(AuthStyle::HeaderKey("x-api-key"), &[]), "sk-real-key");
+        let value = keyed.headers().get("x-api-key").unwrap();
+        assert_eq!(value.to_str().unwrap(), "sk-real-key");
+        assert!(value.is_sensitive());
     }
 
     #[test]
-    fn apply_auth_bearer_skips_empty_key() {
-        let record = ProviderRecord {
-            id: "test",
-            display_name: "Test",
-            capabilities: &[Capability::TextGen],
-            default_base_url: "",
-            auth_style: AuthStyle::BearerToken,
-            requires_key: false,
-            extra_headers: &[],
-        };
-        let client = reqwest::Client::new();
-        let builder = client.get("https://example.com");
-        let _ = ProviderRegistry::apply_auth(&record, builder, "");
-    }
-
-    #[test]
-    fn apply_auth_header_key_sends_value_with_real_key() {
-        let record = ProviderRecord {
-            id: "test",
-            display_name: "Test",
-            capabilities: &[Capability::TextGen],
-            default_base_url: "",
-            auth_style: AuthStyle::HeaderKey("x-api-key"),
-            requires_key: true,
-            extra_headers: &[],
-        };
-        let client = reqwest::Client::new();
-        let builder = client.get("https://example.com");
-        let req = ProviderRegistry::apply_auth(&record, builder, "sk-real-key")
-            .build()
-            .unwrap();
-        assert_eq!(
-            req.headers().get("x-api-key").map(|v| v.to_str().unwrap()),
-            Some("sk-real-key"),
-            "HeaderKey branch must send the header with the real key"
-        );
-    }
-
-    #[test]
-    fn apply_auth_header_key_skips_empty_key() {
-        // HeaderKey branch must omit the header entirely when the key is
-        // empty, matching BearerToken's own `!is_empty()` guard for the
-        // identical case.
-        let record = ProviderRecord {
-            id: "test",
-            display_name: "Test",
-            capabilities: &[Capability::TextGen],
-            default_base_url: "",
-            auth_style: AuthStyle::HeaderKey("x-api-key"),
-            requires_key: false,
-            extra_headers: &[],
-        };
-        let client = reqwest::Client::new();
-        let builder = client.get("https://example.com");
-        let req = ProviderRegistry::apply_auth(&record, builder, "")
-            .build()
-            .unwrap();
-        assert!(
-            req.headers().get("x-api-key").is_none(),
-            "HeaderKey branch must omit the header entirely for an empty key, not send it empty"
-        );
-    }
-
-    #[test]
-    fn apply_auth_extra_headers_appended() {
-        let record = ProviderRecord {
-            id: "test",
-            display_name: "Test",
-            capabilities: &[Capability::TextGen],
-            default_base_url: "",
-            auth_style: AuthStyle::HeaderKey("x-api-key"),
-            requires_key: true,
-            extra_headers: &[("anthropic-version", "2023-06-01")],
-        };
-        let client = reqwest::Client::new();
-        let builder = client.get("https://example.com");
-        let _ = ProviderRegistry::apply_auth(&record, builder, "sk-ant-test");
+    fn apply_auth_with_empty_key_omits_auth_header_but_keeps_extra_headers() {
+        for style in [AuthStyle::BearerToken, AuthStyle::HeaderKey("x-api-key")] {
+            let req = authed(&record(style, &[("anthropic-version", "2023-06-01")]), "");
+            assert!(req.headers().get("authorization").is_none());
+            assert!(req.headers().get("x-api-key").is_none());
+            assert_eq!(req.headers().get("anthropic-version").unwrap().to_str().unwrap(), "2023-06-01");
+        }
     }
 
     #[test]
     fn aliases_have_correct_auth_style() {
         let r = ProviderRegistry::global();
-        let dalle3    = r.get("dalle3").unwrap();
-        let gpt_img_1 = r.get("gpt_image_1").unwrap();
-        assert!(matches!(dalle3.auth_style,    AuthStyle::BearerToken));
-        assert!(matches!(gpt_img_1.auth_style, AuthStyle::BearerToken));
-
-        let imagen4    = r.get("imagen4").unwrap();
-        let nano       = r.get("nano_banana").unwrap();
-        assert!(matches!(imagen4.auth_style, AuthStyle::HeaderKey("x-goog-api-key")));
-        assert!(matches!(nano.auth_style,    AuthStyle::HeaderKey("x-goog-api-key")));
+        for id in ["dalle3", "gpt_image_1"] {
+            assert!(matches!(r.get(id).unwrap().auth_style, AuthStyle::BearerToken), "{}", id);
+        }
+        for id in ["imagen4", "nano_banana"] {
+            assert!(matches!(r.get(id).unwrap().auth_style, AuthStyle::HeaderKey("x-goog-api-key")), "{}", id);
+        }
     }
 
     #[test]
@@ -429,41 +352,18 @@ mod tests {
     }
 
     #[test]
-    fn shared_ai_client_returns_same_pool() {
-        let a = shared_ai_client();
-        let b = shared_ai_client();
-        // Both should be clones of the same pool; pointer-equality not possible
-        // on reqwest::Client, but confirming two calls don't panic suffices.
-        drop(a);
-        drop(b);
-    }
-
-    // ── resolve_base_url tests (R2 normalization) ──────────────────────────────
-
-    #[test]
-    fn resolve_base_url_r2_strips_trailing_v1_for_anthropic() {
-        // user sets "https://api.anthropic.com/v1" — must not double-append.
-        assert_eq!(
-            ProviderRegistry::resolve_base_url("anthropic", "https://api.anthropic.com/v1"),
-            "https://api.anthropic.com"
-        );
-        // Already canonical — unchanged.
-        assert_eq!(
-            ProviderRegistry::resolve_base_url("anthropic", "https://api.anthropic.com"),
-            "https://api.anthropic.com"
-        );
-        // Trailing slash variant.
-        assert_eq!(
-            ProviderRegistry::resolve_base_url("anthropic", "https://api.anthropic.com/v1/"),
-            "https://api.anthropic.com"
-        );
+    fn resolve_base_url_strips_trailing_v1_for_anthropic() {
+        for url in ["https://api.anthropic.com/v1", "https://api.anthropic.com", "https://api.anthropic.com/v1/"] {
+            assert_eq!(ProviderRegistry::resolve_base_url("anthropic", url), "https://api.anthropic.com");
+        }
     }
 
     #[test]
-    fn resolve_base_url_empty_falls_back_to_registry_default_anthropic() {
+    fn resolve_base_url_empty_falls_back_to_registry_default() {
+        assert_eq!(ProviderRegistry::resolve_base_url("anthropic", ""), "https://api.anthropic.com");
         assert_eq!(
-            ProviderRegistry::resolve_base_url("anthropic", ""),
-            "https://api.anthropic.com"
+            ProviderRegistry::resolve_base_url("gemini", ""),
+            "https://generativelanguage.googleapis.com/v1beta"
         );
     }
 
@@ -476,26 +376,18 @@ mod tests {
     }
 
     #[test]
-    fn resolve_base_url_falls_back_to_registry_default_gemini() {
-        assert_eq!(
-            ProviderRegistry::resolve_base_url("gemini", ""),
-            "https://generativelanguage.googleapis.com/v1beta"
-        );
-    }
-
-    #[test]
     fn resolve_base_url_unknown_provider_falls_back_to_openai() {
-        assert_eq!(
-            ProviderRegistry::resolve_base_url("unknown_xyz", ""),
-            "https://api.openai.com/v1"
-        );
+        assert_eq!(ProviderRegistry::resolve_base_url("unknown_xyz", ""), "https://api.openai.com/v1");
     }
 
     #[test]
-    fn resolve_base_url_strips_trailing_slash_for_non_anthropic() {
+    fn resolve_base_url_trims_whitespace_and_trailing_slash() {
         assert_eq!(
             ProviderRegistry::resolve_base_url("openai", "https://api.openai.com/v1/"),
             "https://api.openai.com/v1"
         );
+        assert_eq!(ProviderRegistry::resolve_base_url("openai", " https://x.com/v1/ "), "https://x.com/v1");
+        assert_eq!(ProviderRegistry::resolve_base_url("gemini", "  /  "), "https://generativelanguage.googleapis.com/v1beta");
+        assert_eq!(ProviderRegistry::resolve_base_url("local", "   "), "");
     }
 }

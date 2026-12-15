@@ -9,34 +9,36 @@ use crate::nodes::util::{
     reqwest_err_msg, PollFault, PollRetry, SsrfPolicy,
 };
 
-use super::shared::{fetch_image_bytes, network_err, DOWNLOAD_BACKOFF_MS};
+use super::shared::{fetch_image_bytes, mime_to_ext, network_err, DOWNLOAD_BACKOFF_MS};
 
 // -- ComfyUI ------------------------------------------------------------------
 //
-// Async poll pattern:
-//   1. POST /prompt {prompt: workflow} → {prompt_id}
-//   2. GET /history/{prompt_id} until status.completed == true (or error/timeout)
-//   3. Traverse outputs nodes → images → GET /view?filename=...&subfolder=...&type=output
-//      Preview images (type "temp") are skipped when the workflow also saves
-//      images; a workflow that only previews still returns them.
-//      Any image that cannot be downloaded fails the node.
+// 1. POST /prompt {prompt: workflow} -> {prompt_id}
+// 2. GET /history/{prompt_id} until status.completed (or error/timeout)
+// 3. GET /view for each output image. Preview images (type "temp") are skipped
+//    when the workflow also saves images. A failed download fails the node, as
+//    does a total past MAX_TOTAL_IMAGE_BYTES.
 // A job still queued or running when the node gives up or is cancelled is
 // cancelled on the server (GET /queue, then POST /interrupt or POST /queue).
-// SSRF: validated once on base_url (all derived URLs share the same host).
-// workflow must be in ComfyUI API format (not the UI JSON format).
+// The workflow must be in ComfyUI API format, not the UI format.
 
 const COMFYUI_POLL_MAX_ITERS: u32  = 300;   // 600 s at 2000 ms per poll
 const COMFYUI_POLL_INTERVAL_MS: u64 = 2000;
 const CANCEL_REQUEST_TIMEOUT_SECS: u64 = 5;
+/// Base64 text held for one run's images. Each image is already capped at
+/// 10 MiB when it is read.
+const MAX_TOTAL_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 
 pub(super) async fn gen_comfyui(
     client: reqwest::Client,
     base_url: &str,
     workflow: Value,
 ) -> NodeOutput {
-    // ComfyUI is local-only, same rationale as gen_a1111 above. Single check
-    // on base_url covers /prompt, /history, and /view (all derive from the
-    // same host).
+    if let Err(e) = super::local_base_url(base_url) {
+        return NodeOutput::failure(e);
+    }
+
+    // One check covers /prompt, /history and /view: they share base_url's host.
     if let Err(e) = check_host_ssrf_from_url(base_url, SsrfPolicy::AllowLocal).await {
         return NodeOutput::failure(NodeError::unrecoverable("SSRF_BLOCKED", e));
     }
@@ -44,7 +46,6 @@ pub(super) async fn gen_comfyui(
     let base = base_url.trim_end_matches('/');
     let ts   = Utc::now().timestamp_millis();
 
-    // Submit workflow
     let submit_url = format!("{}/prompt", base);
     let body       = json!({ "prompt": workflow });
 
@@ -81,7 +82,6 @@ pub(super) async fn gen_comfyui(
 
     let mut guard = CancelOnDrop::new(client.clone(), base, &prompt_id);
 
-    // Poll /history/{prompt_id} until completed
     let history_url = format!("{}/history/{}", base, prompt_id);
 
     let outputs = match comfyui_poll(&client, &history_url, &prompt_id, COMFYUI_POLL_INTERVAL_MS).await {
@@ -102,40 +102,13 @@ pub(super) async fn gen_comfyui(
         }
     };
 
-    // Traverse output nodes → collect images
     let view_base = format!("{}/view", base);
-    let mut files: Vec<Value>  = Vec::new();
     let (images, mut logs) = collect_images(&outputs);
 
-    for (idx, img) in images.iter().enumerate() {
-        match comfyui_fetch_image(&client, &view_base, &img.filename, &img.subfolder, &img.img_type).await {
-            Ok(b64) => {
-                let ext = img.filename.rsplit('.').next().unwrap_or("png");
-                let mime = match ext {
-                    "jpg" | "jpeg" => "image/jpeg",
-                    "webp"         => "image/webp",
-                    "gif"          => "image/gif",
-                    _              => "image/png",
-                };
-                let out_name = format!("comfyui_{}_{}.{}", ts, idx, ext);
-                files.push(json!({
-                    "filename":  out_name,
-                    "data":      b64,
-                    "mime_type": mime
-                }));
-                logs.push(format!("ComfyUI image {} downloaded", img.filename));
-            }
-            Err(e) => {
-                return NodeOutput::failure_with_logs(
-                    NodeError::unrecoverable(
-                        e.code,
-                        format!("ComfyUI image {} could not be downloaded: {}", img.filename, e.message),
-                    ),
-                    logs,
-                );
-            }
-        }
-    }
+    let files = match download_outputs(&client, &view_base, &images, ts, MAX_TOTAL_IMAGE_BYTES, &mut logs).await {
+        Ok(files) => files,
+        Err(e) => return NodeOutput::failure_with_logs(e, logs),
+    };
 
     if files.is_empty() {
         return NodeOutput::failure_with_logs(
@@ -148,6 +121,66 @@ pub(super) async fn gen_comfyui(
         json!({ "files": files, "count": files.len(), "source": "comfyui" }),
         logs,
     )
+}
+
+/// MIME type and file extension for a downloaded image: the image bytes decide,
+/// then the extension of the name ComfyUI reported if it is a known image type,
+/// else PNG.
+fn image_type(filename: &str, b64: &str) -> (&'static str, &'static str) {
+    if let Some(mime) = super::sniff_image_mime(b64) {
+        return (mime, mime_to_ext(mime));
+    }
+    match filename.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).as_deref() {
+        Some("jpg" | "jpeg") => ("image/jpeg", "jpg"),
+        Some("webp")         => ("image/webp", "webp"),
+        Some("gif")          => ("image/gif", "gif"),
+        _                    => ("image/png", "png"),
+    }
+}
+
+/// Downloads every image and fails when one cannot be read or when the base64
+/// text of all of them together passes `budget` bytes.
+async fn download_outputs(
+    client: &reqwest::Client,
+    view_base: &str,
+    images: &[OutputImage],
+    ts: i64,
+    budget: usize,
+    logs: &mut Vec<String>,
+) -> Result<Vec<Value>, NodeError> {
+    let mut files: Vec<Value> = Vec::new();
+    let mut held = 0usize;
+
+    for (idx, img) in images.iter().enumerate() {
+        let b64 = comfyui_fetch_image(client, view_base, &img.filename, &img.subfolder, &img.img_type)
+            .await
+            .map_err(|e| NodeError::unrecoverable(
+                e.code,
+                format!("ComfyUI image {} could not be downloaded: {}", img.filename, e.message),
+            ))?;
+
+        held += b64.len();
+        if held > budget {
+            return Err(NodeError::unrecoverable(
+                "RESPONSE_TOO_LARGE",
+                format!(
+                    "ComfyUI images passed the {} MiB limit after {} of {} were downloaded. Save fewer or smaller images in the workflow.",
+                    budget / (1024 * 1024),
+                    idx,
+                    images.len()
+                ),
+            ));
+        }
+
+        let (mime, ext) = image_type(&img.filename, &b64);
+        files.push(json!({
+            "filename":  format!("comfyui_{}_{}.{}", ts, idx, ext),
+            "data":      b64,
+            "mime_type": mime
+        }));
+        logs.push(format!("ComfyUI image {} downloaded", img.filename));
+    }
+    Ok(files)
 }
 
 /// Cancels a job on the ComfyUI server and describes what happened. A running
@@ -460,12 +493,8 @@ async fn comfyui_fetch_image(
 
 #[cfg(test)]
 mod comfyui_fetch_image_tests {
-    // confirms comfyui_fetch_image is actually wired to the
-    // capped reader end-to-end, not just that shared.rs's helper works in
-    // isolation. comfyui_fetch_image does no SSRF check itself (done once
-    // upstream in gen_comfyui), so a loopback mock URL reaches it directly
-    // -- unlike download_to_base64/flux.rs, no split-out helper is needed
-    // here to make this testable.
+    // End to end through the capped reader; comfyui_fetch_image does no SSRF check
+    // itself, so a loopback mock URL reaches it directly.
     use super::*;
 
     async fn spawn_raw_mock(raw_response: Vec<u8>) -> String {
@@ -789,5 +818,63 @@ mod comfyui_cancel_tests {
         drop(guard);
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(requests(&seen).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod comfyui_download_tests {
+    use super::*;
+
+    async fn repeat_mock(body: Vec<u8>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { return };
+                let mut b = [0u8; 2048];
+                let _ = s.read(&mut b).await;
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(&body).await;
+                let _ = s.shutdown().await;
+            }
+        });
+        format!("http://127.0.0.1:{port}/view")
+    }
+
+    fn three_images() -> Vec<OutputImage> {
+        (0..3).map(|i| OutputImage { filename: format!("i{i}.png"), subfolder: String::new(), img_type: "output".into() }).collect()
+    }
+
+    #[tokio::test]
+    async fn images_past_the_total_budget_fail_and_the_rest_are_not_downloaded() {
+        let body = [b"\x89PNG\r\n\x1a\n".as_slice(), &[7u8; 40]].concat();
+        let each = BASE64.encode(&body).len();
+        let view = repeat_mock(body).await;
+        let client = reqwest::Client::new();
+
+        let mut logs = Vec::new();
+        let e = download_outputs(&client, &view, &three_images(), 1, each * 2, &mut logs).await.expect_err("third image is over");
+        assert_eq!(e.code, "RESPONSE_TOO_LARGE");
+        assert!(e.message.contains("after 2 of 3"), "{}", e.message);
+        assert_eq!(logs.len(), 2);
+
+        let files = download_outputs(&client, &view, &three_images(), 1, each * 3, &mut Vec::new()).await.expect("fits");
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[2]["filename"], "comfyui_1_2.png");
+        assert_eq!(files[2]["mime_type"], "image/png");
+    }
+
+    #[test]
+    fn the_image_type_comes_from_the_bytes_then_a_known_extension_then_png() {
+        let jpeg = BASE64.encode([0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0, 0, 0]);
+        let other = BASE64.encode(b"unknown bytes here");
+        assert_eq!(image_type("x.png", &jpeg), ("image/jpeg", "jpg"));
+        assert_eq!(image_type("A.JPEG", &other), ("image/jpeg", "jpg"));
+        assert_eq!(image_type("a.WEBP", &other), ("image/webp", "webp"));
+        assert_eq!(image_type("a.gif", &other), ("image/gif", "gif"));
+        assert_eq!(image_type("output", &other), ("image/png", "png"));
+        assert_eq!(image_type("a.b/../c", &other), ("image/png", "png"));
     }
 }

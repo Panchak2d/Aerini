@@ -7,28 +7,11 @@ use crate::model::{ExecutionContext, Workflow};
 use super::functions::apply_function;
 use super::parser::{find_matching_close, split_args};
 
-// resolve_expression and try_resolve_function recurse into each other once per
-// level of nested function-call expressions (e.g. {{a(b(c(...)))}}). This caps
-// that recursion so a deeply-nested expression degrades to the same
-// empty-string-plus-warning fallback every other unresolvable expression uses,
-// instead of overflowing the stack.
+/// Caps recursion through nested function calls such as `{{a(b(c()))}}`.
 const MAX_EXPRESSION_DEPTH: usize = 64;
 
-// resolve_value_recursive descends once per level of JSON array/object nesting
-// in a node's config value — a separate recursion path from MAX_EXPRESSION_DEPTH
-// above, keyed off structural nesting rather than {{...}} function-call nesting.
-// Same cap, same fallback, for the same reason.
-//
-// has_expressions below walks the same structure, one level per call, to decide
-// whether resolve_all_strings can take its fast path — it shares this cap so its
-// own recursion never runs deeper than resolve_value_recursive's does, and so a
-// capped-out branch reports `true` (conservatively "assume an expression exists")
-// rather than `false`. That forces resolve_all_strings past the fast path's
-// unguarded `value.clone()` and into resolve_value_recursive, which re-walks the
-// same structure under its own guard and safely replaces whatever exceeds the cap.
-// `false` is only reachable once the whole structure has been walked within the
-// cap, so whenever the fast path's `value.clone()` actually runs, the structure it
-// clones is already known to be within this same depth bound.
+/// Caps recursion through nested arrays and objects in a config value.
+/// `has_expressions` reports `true` past the cap so `resolve_all_strings` takes the guarded path.
 const MAX_VALUE_NESTING_DEPTH: usize = 64;
 
 /// Resolve all `{{...}}` expressions inside a single string template.
@@ -48,15 +31,7 @@ pub fn resolve_string(
     resolve_string_with_map(template, workflow, &name_to_id, ctx, env_allowlist)
 }
 
-// same body as resolve_string, but takes a pre-built name_to_id map
-// instead of rebuilding it from `workflow.nodes` on every
-// call. resolve_value_recursive calls this directly, building the map once
-// per resolve_all_strings() invocation (once per node execution) instead of
-// once per templated string field inside that node's config — a node with
-// K templated fields was doing K redundant O(workflow.nodes) rebuilds per
-// execution, multiplied by loop-body iteration count inside Loop nodes.
-// resolve_string() above is kept as a thin wrapper so its public signature
-// and behavior are unchanged for existing callers/tests.
+/// [`resolve_string`] with a prebuilt name map, so a node's config builds the map once.
 pub(super) fn resolve_string_with_map(
     template:      &str,
     workflow:      &Workflow,
@@ -70,39 +45,50 @@ pub(super) fn resolve_string_with_map(
 
     let mut warnings = Vec::new();
     let mut result = String::with_capacity(template.len());
-    let mut chars = template.char_indices().peekable();
+    let mut rest = template;
 
-    while let Some((i, ch)) = chars.next() {
-        if ch == '{' {
-            if let Some(&(_, '{')) = chars.peek() {
-                chars.next();
-                let mut expr = String::new();
-                let mut closed = false;
-                while let Some((_, ec)) = chars.next() {
-                    if ec == '}' {
-                        if let Some(&(_, '}')) = chars.peek() {
-                            chars.next();
-                            closed = true;
-                            break;
-                        }
-                    }
-                    expr.push(ec);
-                }
-                if !closed {
-                    result.push_str(&template[i..]);
-                    return (result, warnings);
-                }
-                let expr = expr.trim();
-                let (val, mut w) = resolve_expression(expr, workflow, name_to_id, ctx, env_allowlist, 0);
-                warnings.append(&mut w);
-                result.push_str(&val);
-                continue;
-            }
-        }
-        result.push(ch);
+    while let Some(start) = rest.find("{{") {
+        result.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = expression_end(after).or_else(|| after.find("}}")) else {
+            result.push_str(&rest[start..]);
+            return (result, warnings);
+        };
+        let (val, mut w) = resolve_expression(after[..end].trim(), workflow, name_to_id, ctx, env_allowlist, 0);
+        warnings.append(&mut w);
+        result.push_str(&val);
+        rest = &after[end + 2..];
     }
+    result.push_str(rest);
 
     (result, warnings)
+}
+
+/// Byte offset of the `}}` that ends an expression, ignoring any inside a quoted
+/// function argument. Quotes count only within parentheses, as in `parser`.
+fn expression_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let (mut depth, mut quote, mut escaped) = (0usize, 0u8, false);
+    for (i, &c) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if quote != 0 {
+            if c == b'\\' {
+                escaped = true;
+            } else if c == quote {
+                quote = 0;
+            }
+        } else if depth > 0 && (c == b'"' || c == b'\'') {
+            quote = c;
+        } else if c == b'(' {
+            depth += 1;
+        } else if c == b')' {
+            depth = depth.saturating_sub(1);
+        } else if c == b'}' && bytes.get(i + 1) == Some(&b'}') {
+            return Some(i);
+        }
+    }
+    None
 }
 
 fn has_expressions(value: &Value, depth: usize) -> bool {
@@ -295,12 +281,7 @@ pub(super) fn resolve_expression(
         return resolve_special(expr, &segments, workflow, ctx, &mut warnings, env_allowlist);
     }
 
-    // Minimum is 2 segments (`node_name.output`, the whole-output shorthand) or 3+
-    // (`node_name.output.field...`). A 2-segment expression is only accepted when the
-    // second segment is literally "output" — anything else this short is almost
-    // certainly a missing ".output." middle segment, not a real field name, so it
-    // still gets the clear "too short" rejection instead of silently returning the
-    // entire output under the wrong label.
+    // `node.output` is the only valid two-segment form; any other short path lacks `.output.`.
     if segments.len() < 2 || (segments.len() == 2 && segments[1] != "output") {
         warnings.push(format!(
             "Expression '{{{{{}}}}}': path too short — expected '{{{{node_name.output}}}}' or '{{{{node_name.output.field}}}}'. Replaced with empty string.",
@@ -480,6 +461,9 @@ pub(super) fn traverse_path(root: &Value, segments: &[&str]) -> Option<Value> {
                 current = current.get(idx)?;
                 idx_slice = &idx_slice[close + 1..];
             }
+            if !idx_slice.is_empty() {
+                return None;
+            }
         } else {
             current = current.get(seg)?;
         }
@@ -497,15 +481,8 @@ pub(super) fn value_to_string(v: &Value) -> String {
     }
 }
 
-/// Un-escapes a quoted function-argument literal after its outer quotes have
-/// already been stripped, matching the escape convention `parser::split_args`/
-/// `find_matching_close` use when deciding argument boundaries (any `\`
-/// followed by a character is treated as a literal occurrence of that
-/// character there — but those two functions only use it to avoid ending a
-/// string early; they return the still-escaped original slice unchanged).
-/// This is the second half of that same convention: `\"` -> `"`, `\'` -> `'`,
-/// `\\` -> `\`, so `{{upper("say \"hi\"")}}` resolves to `SAY "HI"` instead of
-/// leaving the literal backslashes in place.
+/// Resolves `\"`, `\'` and `\\` in a quoted argument whose outer quotes are already removed.
+/// A trailing lone backslash is dropped.
 fn unescape_quoted(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -514,8 +491,6 @@ fn unescape_quoted(s: &str) -> String {
             if let Some(next) = chars.next() {
                 result.push(next);
             }
-            // Trailing lone backslash (malformed input): dropped silently,
-            // matching the parser's own escape_next-at-EOF no-op.
         } else {
             result.push(c);
         }
@@ -545,6 +520,16 @@ fn try_resolve_function(
 
     let after_paren = &expr[paren_pos + 1..];
     let args_str = find_matching_close(after_paren)?;
+    let trailing = after_paren[args_str.len() + 1..].trim();
+    if !trailing.is_empty() {
+        return Some((
+            String::new(),
+            vec![format!(
+                "Expression '{{{{{}}}}}': unexpected text '{}' after {}(...). Replaced with empty string.",
+                expr, trailing, func_name
+            )],
+        ));
+    }
     let raw_args = split_args(args_str);
 
     let mut warnings = Vec::new();
@@ -661,9 +646,6 @@ mod tests {
 
     #[test]
     fn two_segment_non_output_second_segment_still_rejected() {
-        // Guards against the fix silently returning the *entire* output under a
-        // field name that doesn't actually mean "whole output" — a 2-segment
-        // expression is only valid when segment[1] is literally "output".
         let wf = make_workflow(vec![("n1", "Fetch Data")]);
         let ctx = make_ctx(vec![("n1", json!({"body": "ok", "result": "should not leak"}))], vec![]);
         let (out, warns) = resolve_string("{{Fetch Data.result}}", &wf, &ctx, None);
@@ -812,24 +794,6 @@ mod tests {
     }
 
     #[test]
-    fn simple_field_access() {
-        let wf = make_workflow(vec![("n1", "HTTP Request")]);
-        let ctx = make_ctx(vec![("n1", json!({"body": {"name": "Alice"}}))], vec![]);
-        let (out, warns) = resolve_string("Hello {{HTTP Request.output.body.name}}", &wf, &ctx, None);
-        assert_eq!(out, "Hello Alice");
-        assert!(warns.is_empty());
-    }
-
-    #[test]
-    fn plain_path_still_resolves() {
-        let wf = make_workflow(vec![("n1", "Step 1")]);
-        let ctx = make_ctx(vec![("n1", json!({"val": "hello"}))], vec![]);
-        let (out, warns) = resolve_string("{{Step 1.output.val}}", &wf, &ctx, None);
-        assert_eq!(out, "hello");
-        assert!(warns.is_empty());
-    }
-
-    #[test]
     fn fn_lower_literal() {
         let wf = make_workflow(vec![]);
         let ctx = make_ctx(vec![], vec![]);
@@ -965,11 +929,6 @@ mod tests {
         assert!(warns.is_empty());
     }
 
-    // name_to_id is now built once per resolve_all_strings call and
-    // threaded through every string leaf, instead of rebuilt per leaf. This
-    // exercises multiple templated fields referencing different node names in
-    // a single call, to confirm the shared map resolves every name correctly
-    // (not just the first one built against).
     #[test]
     fn resolve_all_strings_multiple_fields_different_node_names() {
         let wf = make_workflow(vec![("n1", "Fetch"), ("n2", "Transform")]);
@@ -997,21 +956,15 @@ mod tests {
         let wf = make_workflow(vec![("n1", "Step")]);
         let ctx = make_ctx(vec![("n1", json!({"field": null}))], vec![]);
 
-        // null field: resolves to empty string, no warning
         let (out_null, warns_null) = resolve_string("{{Step.output.field}}", &wf, &ctx, None);
         assert_eq!(out_null, "");
         assert!(warns_null.is_empty(), "null field should not warn");
 
-        // missing field: resolves to empty string, WITH warning
         let (out_miss, warns_miss) = resolve_string("{{Step.output.nonexistent}}", &wf, &ctx, None);
         assert_eq!(out_miss, "");
         assert!(!warns_miss.is_empty(), "missing field must warn");
     }
 
-    // ── expression/resolver.rs tests ─────────────────────────────────────
-
-    // Undefined node reference: {{nonexistent.output.value}} → empty string + warning,
-    // no panic. Verifies the "no node named" branch in resolve_expression.
     #[test]
     fn undefined_node_reference_returns_empty_with_warning_no_panic() {
         let wf = make_workflow(vec![]);
@@ -1025,20 +978,15 @@ mod tests {
         );
     }
 
-    // Deep null path: {{Step.output.a.b.c}} where intermediate key b is absent.
-    // traverse_path returns None → empty string + warning, no panic.
     #[test]
     fn deep_null_path_intermediate_absent_returns_empty_no_panic() {
         let wf = make_workflow(vec![("n1", "Step")]);
-        // "a" exists but has no "b" key → path a.b.c is not traversable.
         let ctx = make_ctx(vec![("n1", json!({ "a": {} }))], vec![]);
         let (out, warns) = resolve_string("{{Step.output.a.b.c}}", &wf, &ctx, None);
         assert_eq!(out, "", "absent intermediate key must resolve to empty string");
         assert!(!warns.is_empty(), "must warn about missing path");
     }
 
-    // Expression inside array element: mixed static + {{...}} values in an array
-    // all resolve correctly via resolve_all_strings.
     #[test]
     fn expression_inside_array_element_resolves_correctly() {
         let wf = make_workflow(vec![("n1", "Step")]);
@@ -1052,8 +1000,6 @@ mod tests {
         assert!(warns.is_empty());
     }
 
-    // resolve_all_strings on a deeply nested object: all leaf strings resolved,
-    // non-string values preserved, structure unchanged.
     #[test]
     fn resolve_all_strings_deeply_nested_structure_preserved() {
         let wf = make_workflow(vec![("n1", "Step")]);
@@ -1076,8 +1022,6 @@ mod tests {
         assert!(warns.is_empty());
     }
 
-    // nested function calls comfortably under MAX_EXPRESSION_DEPTH still
-    // resolve normally — the depth cap must not affect legitimate nesting.
     #[test]
     fn nested_function_calls_within_depth_limit_resolve_normally() {
         let wf = make_workflow(vec![]);
@@ -1088,10 +1032,6 @@ mod tests {
         assert!(warns.is_empty());
     }
 
-    // a function-call expression nested past MAX_EXPRESSION_DEPTH — the
-    // {{a(b(c(...)))}} shape identified as an unbounded-recursion
-    // crash reachable via a default write-scope API token or a plain file-drop
-    // import — must degrade to empty string + warning, not overflow the stack.
     #[test]
     fn function_calls_past_depth_limit_return_empty_with_warning_no_panic() {
         let wf = make_workflow(vec![]);
@@ -1105,11 +1045,6 @@ mod tests {
         );
     }
 
-    // JSON array/object structural nesting comfortably under
-    // MAX_VALUE_NESTING_DEPTH still resolves normally, a separate recursion
-    // path from previous function-call nesting, keyed off config-value structure
-    // rather than {{...}} expression nesting. The cap must not affect legitimate
-    // nesting depths.
     #[test]
     fn nested_config_structure_within_depth_limit_resolves_normally() {
         let wf = make_workflow(vec![("n1", "Step")]);
@@ -1127,12 +1062,6 @@ mod tests {
         assert!(warns.is_empty());
     }
 
-    // a node config value whose JSON array/object nesting exceeds
-    // MAX_VALUE_NESTING_DEPTH — the same import-controlled attacker-reachability
-    // profile already established before (write-scope save_workflow, zero-auth
-    // .aerini file-drop import), just via structural nesting instead of
-    // function-call nesting — must degrade to empty string + warning at the
-    // point the cap is hit, not overflow the stack.
     #[test]
     fn config_structure_past_depth_limit_returns_empty_with_warning_no_panic() {
         let wf = make_workflow(vec![]);
@@ -1153,10 +1082,6 @@ mod tests {
         );
     }
 
-    // a node config value with no {{...}} anywhere, nested comfortably
-    // under MAX_VALUE_NESTING_DEPTH, must still take resolve_all_strings' fast
-    // path and come back unchanged — has_expressions' own depth guard must not
-    // affect legitimate expression-free structures at ordinary depths.
     #[test]
     fn has_expressions_false_within_depth_limit_preserves_structure_unchanged() {
         let wf = make_workflow(vec![]);
@@ -1169,13 +1094,6 @@ mod tests {
         assert_eq!(out, input, "expression-free structure within the cap must be returned unchanged");
         assert!(warns.is_empty());
     }
-
-    // A node config value with no {{...}} anywhere at all, but whose JSON
-    // array/object nesting exceeds MAX_VALUE_NESTING_DEPTH, must still be
-    // caught: without its own depth guard, has_expressions would report
-    // `false` regardless of depth, sending the structure through
-    // resolve_all_strings' fast path, where the unguarded `value.clone()`
-    // would recurse to the same unbounded depth.
 
     #[test]
     fn has_expressions_reports_true_past_depth_limit_even_with_no_expressions_present() {
@@ -1197,8 +1115,6 @@ mod tests {
         );
     }
 
-    // quoted function-argument literals must be unescaped, not just
-    // have their outer quotes stripped.
     #[test]
     fn fn_arg_escaped_double_quote_is_unescaped() {
         let wf = make_workflow(vec![]);
@@ -1217,7 +1133,6 @@ mod tests {
 
     #[test]
     fn fn_arg_unescaped_literal_still_works() {
-        // Normal case, no escapes present — must be unaffected by the fix.
         let wf = make_workflow(vec![]);
         let ctx = make_ctx(vec![], vec![]);
         let (out, _) = resolve_string(r#"{{upper("hello")}}"#, &wf, &ctx, None);
@@ -1247,5 +1162,46 @@ mod tests {
         assert_eq!(w.len(), 1);
         assert!(w[0].contains("'n'") && w[0].contains("whole number"));
         assert_eq!(out, json!({"n": "abc", "m": "x5", "allow_local": "true"}));
+    }
+
+    #[test]
+    fn text_after_function_call_returns_empty_with_warning() {
+        let wf = make_workflow(vec![("n1", "List")]);
+        let ctx = make_ctx(vec![("n1", json!({"items": [{"name": "a"}]}))], vec![]);
+        let (out, warns) = resolve_string("{{upper(\"x\") extra}}", &wf, &ctx, None);
+        assert_eq!(out, "");
+        assert!(warns[0].contains("unexpected text 'extra' after upper(...)"));
+        let (out, warns) = resolve_string("{{first(List.output.items).name}}", &wf, &ctx, None);
+        assert_eq!(out, "");
+        assert_eq!(warns.len(), 1);
+    }
+
+    #[test]
+    fn text_after_array_index_returns_empty_with_warning() {
+        let wf = make_workflow(vec![("n1", "List")]);
+        let ctx = make_ctx(vec![("n1", json!({"items": ["a", "b"]}))], vec![]);
+        let (out, warns) = resolve_string("{{List.output.items[0]abc}}", &wf, &ctx, None);
+        assert_eq!(out, "");
+        assert!(warns[0].contains("not found"));
+        let (out, _) = resolve_string("{{List.output.items[1]}}", &wf, &ctx, None);
+        assert_eq!(out, "b");
+    }
+
+    #[test]
+    fn closing_braces_inside_quoted_argument_do_not_end_expression() {
+        let wf = make_workflow(vec![]);
+        let ctx = make_ctx(vec![], vec![]);
+        let (out, warns) = resolve_string(r#"a {{replace("x}}y", "}}", "-")}} b"#, &wf, &ctx, None);
+        assert_eq!(out, "a x-y b");
+        assert!(warns.is_empty());
+    }
+
+    #[test]
+    fn apostrophe_in_field_name_does_not_swallow_later_expressions() {
+        let wf = make_workflow(vec![("n1", "Step")]);
+        let ctx = make_ctx(vec![("n1", json!({"it's": "ok"}))], vec![]);
+        let (out, warns) = resolve_string(r#"{{Step.output.it's}} {{upper("x")}}"#, &wf, &ctx, None);
+        assert_eq!(out, "ok X");
+        assert!(warns.is_empty());
     }
 }

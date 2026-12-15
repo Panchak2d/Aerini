@@ -1,25 +1,24 @@
 use chrono::Utc;
 use serde_json::{json, Value};
-use url::Url;
 
 use crate::error::NodeError;
 use crate::model::NodeOutput;
-use crate::nodes::util::{check_host_ssrf_from_url, read_json_response_capped, SsrfPolicy};
+use crate::nodes::util::{
+    check_host_ssrf_from_url, read_json_response_capped, SsrfPolicy, MAX_JSON_RESPONSE_BYTES,
+};
 
-use super::shared::{network_err, strip_data_uri_prefix};
+use super::shared::{mime_to_ext, network_err, strip_data_uri_prefix};
 
 // -- Automatic1111 / Stable Diffusion WebUI -----------------------------------
 //
-// Single POST call with batch_size=n (native batch).
-// Optional HTTP Basic auth: URL-embedded credentials (user:pass@host) OR
-// separate username/password config fields (explicit fields take priority).
-// Response images may carry a data: URI prefix -- stripped via strip_data_uri_prefix.
-// With batch_size > 1 and the return_grid option on (the default), the response
-// lists the grid image first; info.index_of_first_image says where the real
-// images start, and the entries before it are skipped.
-// timeout_secs overrides the shared_ai_client()'s 120s default for this request
-// only (RequestBuilder::timeout supersedes ClientBuilder::timeout, reqwest VERIFIED
-// behavior) -- local batch generation can legitimately exceed 120s.
+// One POST with batch_size=n. With batch_size > 1 and return_grid on (the
+// default) the reply lists the grid image first; info.index_of_first_image says
+// where the real images start. Images may carry a data: URI prefix.
+// timeout_secs replaces the shared client's 120s for this request only: local
+// batches can run longer.
+// The server encodes by its samples_format setting, so the file type is read
+// from the image bytes. A timeout or cancel only closes the connection: the
+// interrupt endpoint stops whatever job is running, possibly someone else's.
 
 pub(super) struct A1111Params {
     pub(super) base_url:        String,
@@ -35,6 +34,48 @@ pub(super) struct A1111Params {
     pub(super) timeout_secs:    u64,
 }
 
+/// Decodes the `%XX` escapes of a URL's user or password part. The url crate
+/// hands those parts back still escaped; anything that is not an escape stays.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escape = (bytes[i] == b'%' && i + 2 < bytes.len())
+            .then(|| {
+                let hi = (bytes[i + 1] as char).to_digit(16)?;
+                let lo = (bytes[i + 2] as char).to_digit(16)?;
+                Some((hi * 16 + lo) as u8)
+            })
+            .flatten();
+        match escape {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn response_read_error(status: u16, e: String) -> NodeError {
+    if e.contains("MB limit") {
+        return NodeError::unrecoverable(
+            "RESPONSE_TOO_LARGE",
+            format!(
+                "A1111 returned more image data than the {} MB response limit, so every image of this run was discarded. Lower n, width or height. ({})",
+                MAX_JSON_RESPONSE_BYTES / (1024 * 1024),
+                e
+            ),
+        );
+    }
+    crate::nodes::util::provider_error(status, "PARSE_ERROR", e)
+}
+
 fn first_real_image_index(json: &Value, images_len: usize) -> usize {
     let info = match &json["info"] {
         Value::String(text) => serde_json::from_str::<Value>(text).unwrap_or(Value::Null),
@@ -47,26 +88,20 @@ fn first_real_image_index(json: &Value, images_len: usize) -> usize {
 }
 
 pub(super) async fn gen_a1111(client: reqwest::Client, p: A1111Params) -> NodeOutput {
-    // a1111 is a local-only provider -- base_url (e.g. 127.0.0.1:7860) is the
-    // user's explicit trust signal for this node, so loopback/private/localhost
-    // are permitted here. Link-local, cloud metadata, and RFC 6598 stay blocked
-    // (SsrfPolicy::AllowLocal in util.rs). Cloud providers in this file keep
-    // the strict (SsrfPolicy::Strict) check_host_ssrf_from_url unchanged.
+    let parsed = match super::local_base_url(&p.base_url) {
+        Ok(u)  => u,
+        Err(e) => return NodeOutput::failure(e),
+    };
+
+    // base_url is the user's explicit choice of a local server, so loopback and
+    // private hosts are allowed; link-local, cloud metadata and RFC 6598 stay blocked.
     if let Err(e) = check_host_ssrf_from_url(&p.base_url, SsrfPolicy::AllowLocal).await {
         return NodeOutput::failure(NodeError::unrecoverable("SSRF_BLOCKED", e));
     }
 
-    let parsed = match Url::parse(&p.base_url) {
-        Ok(u)  => u,
-        Err(e) => return NodeOutput::failure(NodeError::unrecoverable(
-            "INVALID_BASE_URL",
-            format!("Invalid base_url: {}", e),
-        )),
-    };
-
     // Extract URL-embedded credentials; explicit config fields take priority.
-    let url_user = parsed.username().to_string();
-    let url_pass = parsed.password().map(|s| s.to_string());
+    let url_user = percent_decode(parsed.username());
+    let url_pass = parsed.password().map(percent_decode);
 
     let auth_user = p.username.filter(|s| !s.is_empty())
         .or(if url_user.is_empty() { None } else { Some(url_user) });
@@ -104,7 +139,7 @@ pub(super) async fn gen_a1111(client: reqwest::Client, p: A1111Params) -> NodeOu
     let status = resp.status().as_u16();
     let json: Value = match read_json_response_capped(resp).await {
         Ok(v)  => v,
-        Err(e) => return NodeOutput::failure(crate::nodes::util::provider_error(status, "PARSE_ERROR", e)),
+        Err(e) => return NodeOutput::failure(response_read_error(status, e)),
     };
 
     if status >= 400 {
@@ -147,11 +182,12 @@ pub(super) async fn gen_a1111(client: reqwest::Client, p: A1111Params) -> NodeOu
                     logs.push(format!("A1111 image {} empty -- skipped", i));
                     continue;
                 }
-                let filename = format!("a1111_{}_{}.png", ts, i);
+                let mime = super::sniff_image_mime(clean_b64).unwrap_or("image/png");
+                let filename = format!("a1111_{}_{}.{}", ts, i, mime_to_ext(mime));
                 files.push(json!({
                     "filename":  filename,
                     "data":      clean_b64,
-                    "mime_type": "image/png"
+                    "mime_type": mime
                 }));
                 logs.push(format!("A1111 image {}/{} generated", i + 1, images.len()));
             }
@@ -189,6 +225,90 @@ mod tests {
         for info in [json!(null), json!("not json"), json!("{}"), json!("{\"index_of_first_image\": 0}"), json!("{\"index_of_first_image\": 5}")] {
             let json = json!({ "images": ["a", "b"], "info": info });
             assert_eq!(first_real_image_index(&json, 2), 0, "{}", json["info"]);
+        }
+    }
+
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+    use std::sync::{Arc, Mutex};
+
+    async fn capture_mock(body: String) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { return };
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                log.lock().expect("log").push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(raw.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("{port}"), seen)
+    }
+
+    fn params(base_url: String) -> A1111Params {
+        A1111Params {
+            base_url, prompt: "p".into(), negative_prompt: String::new(), n: 1, width: 64, height: 64,
+            steps: 1, cfg_scale: 7.0, username: None, password: None, timeout_secs: 10,
+        }
+    }
+
+    fn client() -> reqwest::Client { reqwest::Client::new() }
+
+    #[test]
+    fn percent_escapes_decode_and_stray_percent_signs_stay() {
+        assert_eq!(percent_decode("p%40ss%3Aw%2Bd"), "p@ss:w+d");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("a%zzb%4"), "a%zzb%4");
+        assert_eq!(percent_decode("%C3%A9"), "é");
+    }
+
+    #[tokio::test]
+    async fn url_credentials_are_decoded_before_basic_auth() {
+        let png = BASE64.encode(b"\x89PNG\r\n\x1a\nxxxx");
+        let (port, seen) = capture_mock(format!(r#"{{"images":["{png}"]}}"#)).await;
+        let out = gen_a1111(client(), params(format!("http://us%40er:p%40ss%3Aw%2Bd@127.0.0.1:{port}"))).await;
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let request = seen.lock().expect("log")[0].to_ascii_lowercase();
+        let expected = format!("authorization: basic {}", BASE64.encode("us@er:p@ss:w+d")).to_ascii_lowercase();
+        assert!(request.contains(&expected), "{request}");
+    }
+
+    #[tokio::test]
+    async fn the_image_type_follows_the_bytes_not_a_fixed_png() {
+        let jpeg = BASE64.encode([0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0, 0, 0]);
+        let junk = BASE64.encode(b"not an image at all");
+        let (port, _) = capture_mock(format!(r#"{{"images":["{jpeg}","{junk}"]}}"#)).await;
+        let out = gen_a1111(client(), params(format!("http://127.0.0.1:{port}"))).await;
+        let files = out.output.expect("ok")["files"].clone();
+        assert_eq!(files[0]["mime_type"], "image/jpeg");
+        assert!(files[0]["filename"].as_str().unwrap().ends_with(".jpg"));
+        assert_eq!(files[1]["mime_type"], "image/png");
+        assert!(files[1]["filename"].as_str().unwrap().ends_with(".png"));
+    }
+
+    #[tokio::test]
+    async fn a_reply_over_the_size_cap_is_response_too_large_with_advice() {
+        let (port, _) = capture_mock("x".repeat(11 * 1024 * 1024)).await;
+        let out = gen_a1111(client(), params(format!("http://127.0.0.1:{port}"))).await;
+        let e = out.error.expect("must fail");
+        assert_eq!(e.code, "RESPONSE_TOO_LARGE");
+        assert!(e.message.contains("Lower n"), "{}", e.message);
+    }
+
+    #[tokio::test]
+    async fn a_base_url_that_is_not_a_url_is_invalid_base_url_not_an_ssrf_block() {
+        for bad in ["not a url", "localhost:7860", "ftp://127.0.0.1"] {
+            let e = gen_a1111(client(), params(bad.to_string())).await.error.expect("must fail");
+            assert_eq!(e.code, "INVALID_BASE_URL", "{bad}: {}", e.message);
         }
     }
 }

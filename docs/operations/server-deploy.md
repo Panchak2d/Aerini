@@ -50,6 +50,13 @@ services:
     image: ghcr.io/panchak2d/aerini-server:latest
     ports:
       - "127.0.0.1:7700:7700"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - aerini_data:/data
     environment:
@@ -60,6 +67,8 @@ services:
 volumes:
   aerini_data:
 ```
+
+The container runs with a read-only root filesystem (only `/data` and a `/tmp` tmpfs are writable), all Linux capabilities dropped and `no-new-privileges`; the server needs none of them.
 
 Replace `latest` with a release version to decide yourself when the server updates; see [Updating](updating.md#official-docker-image).
 
@@ -72,7 +81,7 @@ cp .env.example .env   # set AERINI_TOKEN (32+ characters: openssl rand -base64 
 docker compose up -d
 ```
 
-`docker-compose.yml` requires `AERINI_TOKEN` to be set (it fails fast with a clear error if you skip this) and publishes the port as `127.0.0.1:7700:7700`, host-loopback only. Either way, the image defaults to `api` mode and answers its health check on `GET /api/health`. Widen `127.0.0.1:7700` to `0.0.0.0:7700` only once you've read the SSRF and `--trusted-proxy-count` guidance in [Security](../guide/security.md#hardening-a-server-deployment), and put a reverse proxy with TLS in front rather than exposing this port directly.
+`docker-compose.yml` requires `AERINI_TOKEN` to be set (it fails fast with a clear error if you skip this) and publishes the port as `127.0.0.1:7700:7700`, host-loopback only, and applies the same read-only, capability-drop and `no-new-privileges` settings as the example above. Either way, the image defaults to `api` mode and answers its health check on `GET /api/health`. Widen `127.0.0.1:7700` to `0.0.0.0:7700` only once you've read the SSRF and `--trusted-proxy-count` guidance in [Security](../guide/security.md#hardening-a-server-deployment), and put a reverse proxy with TLS in front rather than exposing this port directly.
 
 ### Running `serve` mode in the official image
 

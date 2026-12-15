@@ -1659,7 +1659,7 @@
             "type": "string"
           },
           "provider": {
-            "description": "Provider. gpt_image_1 recommended for cloud. a1111/comfyui for local inference. imagen4/nano_banana -> NanoBanana; dalle3 -> gpt-image-1 (legacy aliases).",
+            "description": "Provider. gpt_image_2 recommended for cloud. a1111/comfyui for local inference. gpt_image_1 and dalle3 run gpt-image-2, because OpenAI shut gpt-image-1 down on 2026-10-23. imagen4/nano_banana -> NanoBanana (legacy aliases).",
             "enum": [
               "gpt_image_1",
               "gpt_image_2",

@@ -10,11 +10,13 @@ const mocks = vi.hoisted(() => ({
   showConfirm: vi.fn(),
   choosePluginDir: vi.fn(),
   listInstalledPlugins: vi.fn(),
+  getSetting: vi.fn(),
+  pickPluginFileDialog: vi.fn(),
 }));
 vi.mock("../ipc/workflow", () => ({
-  getSetting: vi.fn(),
+  getSetting: mocks.getSetting,
   choosePluginDir: mocks.choosePluginDir,
-  pickPluginFileDialog: vi.fn(),
+  pickPluginFileDialog: mocks.pickPluginFileDialog,
   listInstalledPlugins: mocks.listInstalledPlugins,
   installPluginFromPath: mocks.installPluginFromPath,
   removePlugin: vi.fn(),
@@ -293,6 +295,106 @@ describe("plugin-settings Browse, folder not saved", () => {
     await flush();
     expect(mocks.reloadPlugins).not.toHaveBeenCalled();
     expect(toast).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("plugin-settings, failures that must not look like an empty state", () => {
+  const flush = () => new Promise(r => setTimeout(r, 0));
+  const PACK_MEMBER = {
+    filename: "a.wasm", display_name: "Alpha", type_id: "alpha", load_error: null, registry_warning: null,
+    signature_status: null, pack_id: "com.example.pack", pack_display_name: "Example Pack",
+  };
+
+  beforeEach(() => {
+    vi.resetModules();
+    document.body.innerHTML = `
+      <button id="tab-plugins"></button>
+      <span id="plugin-dir-path"></span>
+      <button id="btn-install-plugin"></button>
+      <button id="btn-reload-plugins"></button>
+      <div id="plugin-list"></div>
+      <div id="plugin-restart-banner" hidden></div>`;
+    mocks.getSetting.mockReset().mockResolvedValue("/plugins");
+    mocks.listInstalledPlugins.mockReset().mockResolvedValue([]);
+    mocks.reloadPlugins.mockReset().mockResolvedValue({ loaded: [], builtin_rejected: [], plugin_collisions: [] });
+    mocks.installPluginFromPath.mockReset().mockResolvedValue("plugin.wasm");
+    mocks.pickPluginFileDialog.mockReset();
+  });
+
+  async function bind(onNodesReloaded?: () => void) {
+    const mod = await import("../plugin-settings");
+    const toast = vi.fn();
+    mod.bindPluginSettings(toast, onNodesReloaded);
+    return { toast, mod };
+  }
+
+  const openTab = async () => { document.getElementById("tab-plugins")!.click(); await flush(); };
+  const listText = () => document.getElementById("plugin-list")!.textContent;
+
+  it("a failed list read says so instead of 'No plugins installed.', and reopening the tab retries", async () => {
+    mocks.listInstalledPlugins.mockRejectedValueOnce("permission denied").mockResolvedValueOnce([]);
+    await bind();
+
+    await openTab();
+    expect(listText()).toContain("permission denied");
+    expect(listText()).not.toContain("No plugins installed.");
+
+    await openTab();
+    expect(mocks.listInstalledPlugins).toHaveBeenCalledTimes(2);
+    expect(listText()).toContain("No plugins installed.");
+  });
+
+  it("a failed folder-setting read shows the folder as unavailable, not unset, and reopening retries", async () => {
+    mocks.getSetting.mockRejectedValueOnce("db locked").mockResolvedValueOnce("/plugins");
+    await bind();
+
+    await openTab();
+    expect(document.getElementById("plugin-dir-path")!.textContent).toBe("Unavailable");
+    expect(listText()).toContain("db locked");
+
+    await openTab();
+    expect(document.getElementById("plugin-dir-path")!.textContent).toBe("/plugins");
+  });
+
+  it("a successful load is cached: reopening the tab does not read again", async () => {
+    await bind();
+    await openTab();
+    await openTab();
+    expect(mocks.getSetting).toHaveBeenCalledTimes(1);
+  });
+
+  it("a failed node-list refresh after a good reload does not ask for a restart", async () => {
+    const { toast, mod } = await bind(() => { throw new Error("sidebar broke"); });
+
+    await mod.installWithUpdatePrompt("/src/plugin.wasm", "/plugins", toast);
+
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining("node list did not refresh"), "info");
+    expect(toast.mock.calls[0][0]).not.toContain("Restart");
+    expect(document.getElementById("plugin-restart-banner")!.hidden).toBe(true);
+  });
+
+  it("a file-picker error is reported, while a cancelled pick stays silent", async () => {
+    mocks.pickPluginFileDialog.mockRejectedValueOnce("dialog crashed").mockResolvedValueOnce(null);
+    const { toast } = await bind();
+    await openTab();
+
+    document.getElementById("btn-install-plugin")!.click();
+    await flush();
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining("dialog crashed"), "error");
+
+    document.getElementById("btn-install-plugin")!.click();
+    await flush();
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(mocks.installPluginFromPath).not.toHaveBeenCalled();
+  });
+
+  it("each pack's Remove button names its pack for screen readers", async () => {
+    mocks.listInstalledPlugins.mockResolvedValue([PACK_MEMBER]);
+    await bind();
+    await openTab();
+
+    expect(document.querySelector(".btn-plugin-pack-remove")!.getAttribute("aria-label")).toBe("Remove pack Example Pack");
   });
 });
 

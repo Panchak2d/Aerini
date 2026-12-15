@@ -136,14 +136,30 @@ fn moderated_error(status: &str, json: &Value) -> NodeError {
     NodeError::unrecoverable("CONTENT_POLICY_VIOLATION", format!("BFL {} ({}){}", what, status, detail))
 }
 
+/// True for an https address on bfl.ai or a subdomain (BFL's global and regional
+/// API hosts such as api.bfl.ai and api.eu.bfl.ai).
+fn is_bfl_https_url(raw: &str) -> bool {
+    url::Url::parse(raw).ok().is_some_and(|u| {
+        u.scheme() == "https"
+            && u.host_str().is_some_and(|h| h == "bfl.ai" || h.ends_with(".bfl.ai"))
+    })
+}
+
 async fn bfl_poll(
     client: &reqwest::Client,
     record: &crate::provider::ProviderRecord,
     polling_url: &str,
     api_key: &str,
 ) -> Result<String, NodeError> {
-    // Validate the polling URL before using it. A compromised or MITM'd API
-    // response could supply an internal address (e.g. cloud metadata endpoint).
+    // Every poll carries the BFL key, so the URL a reply names must stay on BFL.
+    if !is_bfl_https_url(polling_url) {
+        return Err(NodeError::unrecoverable(
+            "SSRF_BLOCKED",
+            "BFL returned a polling URL that is not an https address on bfl.ai, so the API key was not sent to it.",
+        ));
+    }
+
+    // The host is also checked against internal ranges, as a reply could name one.
     check_host_ssrf_from_url(polling_url, SsrfPolicy::Strict).await.map_err(|e| {
         NodeError::unrecoverable("SSRF_BLOCKED", e)
     })?;
@@ -253,34 +269,15 @@ async fn bfl_poll_loop(
 mod tests {
     use crate::provider::{AuthStyle, ProviderRegistry};
 
-    /// flux_pro/flux_2_pro are registered with AuthStyle::HeaderKey("x-key")
-    /// — the precondition call_flux_one/bfl_poll depend on, since both
-    /// route auth through ProviderRegistry::apply_auth() rather than
-    /// setting the header manually.
     #[test]
-    fn flux_pro_and_flux_2_pro_use_x_key_header_auth() {
-        let registry = ProviderRegistry::global();
-        let flux_pro = registry.get("flux_pro").expect("flux_pro must be registered");
-        let flux_2_pro = registry.get("flux_2_pro").expect("flux_2_pro must be registered");
-        assert!(matches!(flux_pro.auth_style, AuthStyle::HeaderKey("x-key")));
-        assert!(matches!(flux_2_pro.auth_style, AuthStyle::HeaderKey("x-key")));
-    }
-
-    /// Confirms apply_auth() actually attaches "x-key" with the real key
-    /// value when called with the flux_pro record — not just that the
-    /// record is configured correctly.
-    #[test]
-    fn flux_apply_auth_sends_x_key_header() {
-        let record = ProviderRegistry::global().get("flux_pro").unwrap();
-        let client = reqwest::Client::new();
-        let builder = client.post("https://api.bfl.ai/v1/flux-pro-1.1");
-        let req = ProviderRegistry::apply_auth(record, builder, "bfl-test-key")
-            .build()
-            .unwrap();
-        assert_eq!(
-            req.headers().get("x-key").map(|v| v.to_str().unwrap()),
-            Some("bfl-test-key")
-        );
+    fn both_flux_records_send_the_key_in_the_x_key_header() {
+        for id in ["flux_pro", "flux_2_pro"] {
+            let record = ProviderRegistry::global().get(id).expect(id);
+            assert!(matches!(record.auth_style, AuthStyle::HeaderKey("x-key")));
+            let builder = reqwest::Client::new().post("https://api.bfl.ai/v1/flux-pro-1.1");
+            let req = ProviderRegistry::apply_auth(record, builder, "bfl-test-key").build().unwrap();
+            assert_eq!(req.headers().get("x-key").map(|v| v.to_str().unwrap()), Some("bfl-test-key"), "{id}");
+        }
     }
     use super::bfl_poll_loop;
     use crate::nodes::util::poll_test_support::spawn_sequence_mock;
@@ -390,5 +387,30 @@ mod tests {
 
         let other = timeout_with_job_ref(NodeError::unrecoverable("POLL_FAILED", "m"), "job-1", "u");
         assert_eq!(other.message, "m");
+    }
+
+    use super::{bfl_poll, is_bfl_https_url};
+
+    #[test]
+    fn the_key_is_sent_only_to_https_hosts_on_bfl_ai() {
+        for ok in ["https://api.bfl.ai/v1/get_result?id=1", "https://api.eu.bfl.ai/v1/get_result?id=1", "https://api.us1.bfl.ai/x", "https://bfl.ai/x"] {
+            assert!(is_bfl_https_url(ok), "{ok}");
+        }
+        for bad in [
+            "http://api.bfl.ai/v1/get_result", "https://evil.example/v1", "https://bfl.ai.evil.example/", "https://evilbfl.ai/",
+            "https://api.bfl.ai@evil.example/", "https://127.0.0.1/", "not a url", "",
+        ] {
+            assert!(!is_bfl_https_url(bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_polling_url_off_bfl_ends_the_job_before_any_request_and_stops_the_loop() {
+        let record = ProviderRegistry::global().get("flux_pro").unwrap();
+        let url = spawn_sequence_mock(vec![(200, READY)]).await;
+        let e = bfl_poll(&reqwest::Client::new(), record, &url, "secret").await.expect_err("must refuse");
+        assert_eq!(e.code, "SSRF_BLOCKED");
+        assert!(e.message.contains("bfl.ai"), "{}", e.message);
+        assert!(crate::nodes::image_gen::shared::stops_the_loop(&e.code));
     }
 }

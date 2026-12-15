@@ -848,18 +848,13 @@ fn cleanup_old_temp_files(dir: &std::path::Path) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Installs the memory-tracking allocator's tracker before anything else
-    // — must happen before the first workflow could possibly run, and this
-    // is the earliest point in the app's lifecycle. The #[global_allocator]
-    // itself (aerini-engine/src/lib.rs) is already active from the process's
-    // first allocation regardless; this call only wires up where tracked
-    // allocations get reported to.
+    // The #[global_allocator] (aerini-engine/src/lib.rs) is active from the first allocation;
+    // this wires up where tracked allocations are reported. Must run before any workflow.
     aerini_engine::mem_tracking::install();
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
@@ -938,13 +933,9 @@ pub fn run() {
                 Arc::clone(&event_sink),
             )
             .with_parallel_execution(parallel_execution)
-            // Desktop is single-tenant by definition — the
-            // person who configured this schedule is the same person whose
-            // machine runs it, same trust level as their own manual runs
-            // (see commands/workflow.rs::run_workflow's identical grant).
-            // Never set on aerini-server (main.rs / api_server/mod.rs),
-            // where a scheduled/webhook run has no per-caller token scope to
-            // derive trust from.
+            // Desktop is single-tenant: the person who set up a schedule is the person whose machine
+            // runs it, as with manual runs (commands/workflow.rs::run_workflow). aerini-server never
+            // sets this.
             .with_caller_is_admin(true));
             daemon.set_plugin_dir(commands::scheduler::configured_plugin_dir(&db));
             daemon.start(tauri::async_runtime::handle().inner());
@@ -982,15 +973,8 @@ pub fn run() {
                 }).await;
             });
 
-            // Periodic live memory-breakdown event, consumed by the
-            // frontend's memory indicator. 2s interval — frequent enough
-            // to feel live, cheap enough (a DashMap iteration over however
-            // many runs/nodes are currently in flight, realistically single
-            // digits) that this is not worth making configurable. Emits
-            // only when `snapshot()` is non-empty, i.e. only while at least
-            // one workflow is actually running — most of this product's
-            // target deployments sit idle between scheduled runs, and
-            // there is nothing useful to tell a listener during that time.
+            // Live memory-breakdown event for the frontend's memory indicator, every 2s and only
+            // while a workflow is running.
             let mem_event_sink = Arc::clone(&event_sink);
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -1005,24 +989,9 @@ pub fn run() {
                 }
             });
 
-            // Live-performance push, alongside — not replacing — the 2s
-            // memory-breakdown event above (the MEM chip stays on the slow
-            // poll; this panel is for depth). 300ms: perf_monitor's own
-            // sampler ticks every SAMPLE_INTERVAL_MS=150ms — pushing at
-            // exactly that rate would often re-emit a payload with no new
-            // sampler data since the prior tick; doubling the sampler's own
-            // interval still lands ~6.7x faster than the 2s baseline for a
-            // live-updating view without emitting more often than the
-            // underlying data can actually change. Broadcasts every
-            // currently-running workflow at once
-            // (`perf_monitor::all_live_snapshots`) — the same "all-live,
-            // frontend filters/aggregates per workflow" shape
-            // `memory-breakdown` above uses (`statusbar-fields.ts::initMemChip`
-            // filters `RunBreakdown[]` to `wfManager.currentId` and
-            // aggregates the rest into `bg-mem-badge`) — deliberately not
-            // scoped to a single "currently open" workflow_id, which would
-            // silently lose that same background-runs case. Emits only
-            // when non-empty, same idle-cost reasoning as memory-breakdown.
+            // Live-performance push every 300ms (twice perf_monitor's 150ms sampler tick, so most
+            // emits carry new data). Broadcasts every running workflow; the frontend filters per
+            // workflow. Emitted only when non-empty.
             let perf_event_sink = Arc::clone(&event_sink);
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_millis(300));

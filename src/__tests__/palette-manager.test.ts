@@ -104,6 +104,8 @@ const NO_INPUT_NODE = {
   },
 };
 
+const MANUAL_NODE_WITH_BOTH = { ...HTTP_NODE, type_id: "relay", display_name: "Relay" };
+
 // Minimal Canvas stub — only properties read inside renderPaletteResults
 const mockCanvas = {
   _pendingWireDrop:      null,
@@ -261,12 +263,35 @@ describe("command palette — wire-drop mismatch feedback", () => {
 
     expect(row.classList.contains("palette-result--flash-error")).toBe(true);
     expect(row.style.outline).toBe("");
-    expect(canvas._pendingWireDrop).toBeNull(); // mismatch still cancels the wire-drop, unchanged
 
     vi.advanceTimersByTime(600);
     expect(row.classList.contains("palette-result--flash-error")).toBe(false);
 
     vi.useRealTimers();
+  });
+
+  const NO_OUTPUT_NODE = { ...NO_INPUT_NODE, type_id: "sink", display_name: "Sink", ports: { inputs: NO_INPUT_NODE.ports.outputs, outputs: [] as typeof NO_INPUT_NODE.ports.outputs } };
+
+  it.each([
+    ["output wire", "_pendingWireDrop", "wire-drop-pick", NO_INPUT_NODE],
+    ["input wire", "_pendingInputWireDrop", "input-wire-drop-pick", NO_OUTPUT_NODE],
+  ] as Array<[string, "_pendingWireDrop" | "_pendingInputWireDrop", string, Parameters<typeof registerNodeDescriptors>[0][number]]>)("a refused row keeps the pending %s drop, so the next valid pick still connects", (_label, pendingKey, eventName, unusable) => {
+    const canvas = { ...mockCanvas, [pendingKey]: { fromNode: "n1" } };
+    registerNodeDescriptors([unusable, HTTP_NODE, MANUAL_NODE_WITH_BOTH]);
+    initCommandPalette(canvas as never, vi.fn());
+    const picked = vi.fn();
+    document.getElementById("command-palette-overlay")!.addEventListener(eventName, picked);
+    openPalette();
+
+    const refused = Array.from(document.querySelectorAll<HTMLElement>(".palette-result"))
+      .find(r => r.classList.contains("palette-result--disabled"))!;
+    refused.click();
+    expect(canvas[pendingKey]).not.toBeNull();
+    expect(picked).not.toHaveBeenCalled();
+    expect(document.getElementById("command-palette-overlay")!.classList.contains("hidden")).toBe(false);
+
+    document.querySelector<HTMLElement>(".palette-result:not(.palette-result--disabled)")!.click();
+    expect(picked).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -627,7 +652,23 @@ describe("preset preview tooltip — show delay", () => {
   });
 });
 
-describe("AI provider presets", () => {
+describe("sidebar presets", () => {
+  const COLLECT_NODE = { ...HTTP_NODE, type_id: "collect_files", display_name: "Collect Files" };
+
+  /** A canvas whose placeNode records the preset it was handed at the moment of placement. */
+  function presetCanvas() {
+    const placements: Array<{ name: unknown; config: any }> = [];
+    const canvas: Record<string, unknown> = { ...mockCanvas, _pendingPresetConfig: undefined, _pendingPresetName: undefined };
+    canvas.placeNode = vi.fn(() => {
+      placements.push({ name: canvas._pendingPresetName, config: canvas._pendingPresetConfig });
+      canvas._pendingPresetConfig = undefined;
+      canvas._pendingPresetName = undefined;
+    });
+    return { canvas, placements };
+  }
+
+  const preset = (search: string) => document.querySelector<HTMLElement>(`.palette-preset[data-search*="${search}"]`)!;
+
   beforeEach(() => {
     document.body.innerHTML = `<div id="node-palette"></div><div id="canvas"></div>`;
   });
@@ -639,15 +680,97 @@ describe("AI provider presets", () => {
   it.each([
     ["gpt", "GPT (OpenAI)", "openai", "gpt-5.6"],
     ["gemini", "Gemini (Google)", "gemini", "gemini-3.8-flash"],
-  ])("%s preset places a node with the current model", (search, name, provider, model) => {
-    const placed = { data: { config: {} as Record<string, unknown>, name: "" } };
-    const canvas = { ...mockCanvas, placeNode: vi.fn().mockReturnValue(placed) };
+  ])("%s preset is handed to the canvas before placement, so the node is named and configured inside the add step", (search, name, provider, model) => {
+    const { canvas, placements } = presetCanvas();
     buildSidebarPalette([AI_NODE], canvas as never, vi.fn());
 
-    document.querySelector<HTMLElement>(`.palette-preset[data-search*="${search}"]`)!.click();
+    preset(search).click();
 
-    expect(placed.data.name).toBe(name);
-    expect(placed.data.config).toMatchObject({ provider, model });
+    expect(placements).toHaveLength(1);
+    expect(placements[0].name).toBe(name);
+    expect(placements[0].config).toMatchObject({ provider, model });
+  });
+
+  it("each placement of a preset gets its own copy of the config arrays", () => {
+    const { canvas, placements } = presetCanvas();
+    buildSidebarPalette([COLLECT_NODE], canvas as never, vi.fn());
+
+    preset("collect files").click();
+    placements[0].config.sources[0].name = "Renamed";
+    placements[0].config.sources.push({ id: "src_2" });
+    preset("collect files").click();
+
+    expect(placements[1].config.sources).toEqual([{ id: "src_1", name: "Source 1", source_expr: "" }]);
+  });
+
+  it("a dragged preset stages a copy of its name and config for the drop", () => {
+    const { canvas } = presetCanvas();
+    buildSidebarPalette([COLLECT_NODE], canvas as never, vi.fn());
+
+    preset("collect files").dispatchEvent(new MouseEvent("mousedown", { button: 0, clientX: 0, clientY: 0, bubbles: true }));
+    window.dispatchEvent(new MouseEvent("mousemove", { clientX: 20, clientY: 0 }));
+    window.dispatchEvent(new MouseEvent("mouseup"));
+
+    expect(canvas._pendingPresetName).toBe("Collect Files");
+    expect(canvas._pendingPresetConfig).toEqual({ sources: [{ id: "src_1", name: "Source 1", source_expr: "" }] });
+  });
+});
+
+describe("sidebar palette rebuild", () => {
+  beforeEach(() => {
+    document.body.innerHTML = `<input id="node-search" /><div id="node-palette"></div><div id="canvas"></div>`;
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = "";
+  });
+
+  const visibleItems = () =>
+    Array.from(document.querySelectorAll<HTMLElement>(".palette-item:not(.palette-preset):not(.hidden)")).map(el => el.dataset.search);
+
+  it("keeps the search text applied and the collapsed categories collapsed", () => {
+    buildSidebarPalette(ALL_NODES, mockCanvas as never, vi.fn());
+    (document.getElementById("node-search") as HTMLInputElement).value = "slack";
+    const aiHeader = Array.from(document.querySelectorAll<HTMLElement>(".palette-category"))
+      .find(h => h.textContent === "Ai")!;
+    aiHeader.click();
+
+    buildSidebarPalette(ALL_NODES, mockCanvas as never, vi.fn());
+
+    expect(visibleItems()).toHaveLength(1);
+    expect(visibleItems()[0]).toContain("slack");
+    const rebuiltAiHeader = Array.from(document.querySelectorAll<HTMLElement>(".palette-category"))
+      .find(h => h.textContent === "Ai")!;
+    expect(rebuiltAiHeader.classList.contains("collapsed")).toBe(true);
+  });
+});
+
+describe("node category from a plugin descriptor", () => {
+  const ODD_NODE = { ...HTTP_NODE, type_id: "odd_plugin", display_name: "Odd", is_plugin: true, node_type: 'x" onmouseover="boom' as never };
+
+  afterEach(() => {
+    document.body.innerHTML = "";
+  });
+
+  it("an unknown node_type lists the node under Utility and never reaches an attribute", () => {
+    document.body.innerHTML = `<div id="node-palette"></div><div id="canvas"></div>`;
+    buildSidebarPalette([ODD_NODE], mockCanvas as never, vi.fn());
+
+    const item = document.querySelector<HTMLElement>('.palette-item[data-search*="odd"]')!;
+    expect(item.dataset.cat).toBe("utility");
+    expect(document.querySelector("[onmouseover]")).toBeNull();
+    expect(Array.from(document.querySelectorAll(".palette-category")).map(h => h.textContent)).toContain("Utility");
+  });
+
+  it("the command palette puts it under Utility too", () => {
+    document.body.innerHTML = `<div id="command-palette-overlay" class="hidden"><input id="palette-search" /><div id="palette-results"></div></div>`;
+    registerNodeDescriptors([ODD_NODE]);
+    initCommandPalette(mockCanvas as never, vi.fn());
+    openPalette();
+
+    expect(document.querySelector(".palette-group-label")!.textContent).toBe("Utility");
+    expect(document.querySelector("[onmouseover]")).toBeNull();
+    closePalette();
   });
 });
 

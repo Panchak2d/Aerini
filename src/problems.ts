@@ -63,6 +63,13 @@ export interface ProblemGraph {
 
 const REF_RE = /\{\{([\s\S]*?)\}\}/g;
 const MAX_PROBLEMS = 200;
+/** A "field" holding these is more likely the start of an expression than a key, so it is not checked. */
+const OPERATOR_CHARS = /[\s+*/%<>=!&|?:()]/;
+
+/** Notes and frames carry a name but have no output, so they are never a reference target. */
+function isNote(n: ProblemNode): boolean {
+  return n.data.node_type_id === "note";
+}
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -113,13 +120,14 @@ export function collectReferenceProblems(graph: ProblemGraph): Problem[] {
   const problems: Problem[] = [];
   const byName = new Map<string, ProblemNode[]>();
   for (const n of graph.nodes.values()) {
+    if (isNote(n)) continue;
     const list = byName.get(n.data.name);
     if (list) list.push(n);
     else byName.set(n.data.name, [n]);
   }
 
   for (const n of graph.nodes.values()) {
-    if (n.data.node_type_id === "note") continue;
+    if (isNote(n)) continue;
     const list = byName.get(n.data.name) ?? [];
     if (list.length > 1) {
       problems.push({
@@ -140,10 +148,10 @@ export function collectReferenceProblems(graph: ProblemGraph): Problem[] {
   }
 
   for (const node of graph.nodes.values()) {
-    if (node.disabled || node.data.node_type_id === "note" || problems.length >= MAX_PROBLEMS) continue;
+    if (node.disabled || isNote(node) || problems.length >= MAX_PROBLEMS) continue;
     const upstream = getUpstreamNodes(graph, node.data.id);
     const upstreamIds = new Set(upstream.map(u => u.id));
-    const nameOrder = [...upstream.map(u => u.name), ...[...graph.nodes.values()].filter(o => o.data.id !== node.data.id).map(o => o.data.name)];
+    const nameOrder = [...upstream.map(u => u.name), ...[...graph.nodes.values()].filter(o => o.data.id !== node.data.id && !isNote(o)).map(o => o.data.name)];
     const seen = new Set<string>();
 
     for (const [field, value] of Object.entries(node.data.config ?? {})) {
@@ -177,7 +185,7 @@ function checkReference(
   const base = { nodeId: node.data.id, nodeName: node.data.name, field, severity: "warning" as const };
   const key = `ref:${node.data.id}:${field}:${raw}`;
 
-  const sources = [...graph.nodes.values()].filter(n => n.data.name === name);
+  const sources = [...graph.nodes.values()].filter(n => !isNote(n) && n.data.name === name);
   if (sources.length === 0) {
     const best = closestPath(name, nameOrder);
     return {
@@ -204,15 +212,16 @@ function checkReference(
   const first = segs[2];
   if (first === undefined) return null;
   const keyName = topLevelKey(first);
-  if (schemaKeys(source.data.output_schema).length === 0 || keyName === "") return null;
+  if (schemaKeys(source.data.output_schema).length === 0 || keyName === "" || OPERATOR_CHARS.test(keyName)) return null;
   const known = knownTopLevel(source.data.id, source.data.output_schema);
   if (known.includes(keyName)) return null;
   const best = closestPath(keyName, known);
+  const prefix = segs.slice(0, 3).join(".");
   return {
     ...base, key, kind: "missing-field",
     message: `${name} has no "${keyName}".`,
     fix: best
-      ? { label: `Use ${best}`, before: raw, after: replaceLast(raw, keyName, best) }
+      ? { label: `Use ${best}`, before: raw, after: replaceFirst(raw, prefix, `${name}.output.${best}${first.slice(keyName.length)}`) }
       : undefined,
   };
 }
