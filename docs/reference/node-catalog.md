@@ -497,7 +497,7 @@ Ports. In: `input` (In), `reference_images` (Reference Images); Out: `output` (O
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `provider` | string | Yes | Provider. gpt_image_1 recommended for cloud. a1111/comfyui for local inference. imagen4/nano_banana -&gt; NanoBanana; dalle3 -&gt; gpt-image-1 (legacy aliases). One of: `gpt_image_1`, `gpt_image_2`, `flux_pro`, `flux_2_pro`, `imagen4`, `nano_banana`, `dalle3`, `a1111`, `comfyui`. |
+| `provider` | string | Yes | Provider. gpt_image_2 recommended for cloud. a1111/comfyui for local inference. gpt_image_1 and dalle3 run gpt-image-2, because OpenAI shut gpt-image-1 down on 2026-10-23. imagen4/nano_banana -&gt; NanoBanana (legacy aliases). One of: `gpt_image_1`, `gpt_image_2`, `flux_pro`, `flux_2_pro`, `imagen4`, `nano_banana`, `dalle3`, `a1111`, `comfyui`. |
 | `api_key` | string | No | API key from Connections. OpenAI key for GPT Image; Google AI key for NanoBanana; BFL key for Flux. Not used for a1111 or comfyui. |
 | `aspect_ratio` | string | No | NanoBanana / Gemini only. Supported: 1:1 1:4 1:8 2:3 3:2 3:4 4:1 4:3 4:5 5:4 8:1 9:16 16:9 21:9. Default: 1:1 |
 | `base_url` | string | No | Local provider base URL (a1111/comfyui). e.g. http://127.0.0.1:7860 for a1111, http://127.0.0.1:8188 for comfyui. May embed credentials: http://user:pass@host:port |

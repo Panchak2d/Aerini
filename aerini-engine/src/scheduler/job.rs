@@ -1,19 +1,7 @@
-//! Scheduler data types — wire-safe, shared between engine and server binary.
+//! Scheduler data types shared by the engine and the server binary.
 //!
-//! # Key types
-//!
-//! - [`TriggerKind`] — serde-tagged enum; field names are part of the JSON wire contract.
-//!   Tag field is `"kind"`, variants are `snake_case`.
-//! - [`ScheduledJobRow`] — mirrors the `scheduled_jobs` SQLite table; returned by
-//!   `get_scheduled_jobs` IPC command.
-//! - [`SchedulerStatusEvent`] — emitted to the frontend on every job state transition.
-//! - [`SchedulerError`] — structured error returned as JSON so the frontend can
-//!   pattern-match on `error_kind` and show the appropriate modal (e.g. port-conflict dialog).
-//!
-//! # Frozen
-//!
-//! All serde field names and tag values in this module are frozen wire contracts.
-//! Changing them breaks the TypeScript frontend and any server API clients.
+//! Serde field names and tag values here are wire contracts with the TypeScript
+//! frontend and server API clients; changing one breaks them.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -34,34 +22,23 @@ pub enum TriggerKind {
         path: String,
         method: String,
         secret: String,
-        /// Suppresses re-firing the workflow for a request whose body was
-        /// already seen within this many seconds (0 = disabled). Added after
-        /// the original four fields — `#[serde(default)]` keeps older
-        /// persisted rows (missing this field) deserializing as `0`,
-        /// unchanged behavior.
+        /// Skips a request whose body was already seen within this many seconds (0 = off).
         #[serde(default)]
         dedup_window_secs: u64,
-        /// Requires an `x-webhook-timestamp` header within five minutes of
-        /// now, as the Webhook node's `validate_timestamp` setting. Absent
-        /// in rows persisted before this field existed, which read as off.
+        /// Requires an `x-webhook-timestamp` header within five minutes of now.
         #[serde(default)]
         validate_timestamp: bool,
     },
     /// No automatic trigger — only fires via manual Run press.
     /// Background scheduling is not supported for this trigger type.
     Manual,
-    /// Sourced from a trigger-capable WASM plugin (`aerini-node-with-trigger`'s
-    /// `trigger` export). `type_id` identifies which installed plugin acts as
-    /// the source, resolved against the configured plugin directory at arm
-    /// time — not a path, so this stays valid across a plugin reinstall at
-    /// the same type_id. `config` is the trigger node's resolved
-    /// configuration, JSON-encoded as a single object string, passed
-    /// through unchanged to the plugin's `events(config)` call.
+    /// Events from a trigger-capable WASM plugin. `type_id` is resolved against the
+    /// plugin directory when the job is armed; `config` is the trigger node's
+    /// configuration as a JSON object string, passed unchanged to `events(config)`.
     Plugin { type_id: String, config: String },
 }
 
 impl TriggerKind {
-    /// Human-readable label shown in the UI.
     #[allow(dead_code)]
     pub fn label(&self) -> &'static str {
         match self {
@@ -110,14 +87,11 @@ pub struct ScheduledJobRow {
     pub created_at:    String,
 }
 
-/// Placeholder written into a redacted row's `trigger_kind` in place of a
-/// real webhook secret. Deliberately non-empty so it can't be mistaken for
-/// an unset/empty secret.
+/// Replaces a webhook secret, or an unreadable `trigger_kind`, in a redacted row.
 const REDACTED_WEBHOOK_SECRET: &str = "<redacted>";
 
 impl ScheduledJobRow {
-    /// Discriminant of the stored trigger, matching `TriggerKind`'s serde tag.
-    /// `None` if `trigger_kind` isn't valid `TriggerKind` JSON.
+    /// The stored trigger's serde tag, or `None` if `trigger_kind` is not valid `TriggerKind` JSON.
     pub fn trigger_type(&self) -> Option<String> {
         let kind = serde_json::from_str::<TriggerKind>(&self.trigger_kind).ok()?;
         Some(match kind {
@@ -130,34 +104,29 @@ impl ScheduledJobRow {
         }.to_string())
     }
 
-    /// Returns a copy with any `Webhook` trigger's `secret` replaced by
-    /// [`REDACTED_WEBHOOK_SECRET`]. Every other field, and every other
-    /// trigger kind, is unchanged.
+    /// Returns a copy that is safe to hand outside the engine (HTTP response, IPC reply).
     ///
-    /// Internal engine consumers (`scheduler/mod.rs`, `scheduler/runner.rs`)
-    /// need the real secret to arm listeners and validate incoming webhook
-    /// requests, so they must keep reading rows straight from `SchedulerDb`.
-    /// This method exists only for call sites that hand a row to something
-    /// outside the engine's trust boundary — an HTTP response or an IPC
-    /// reply — where the raw secret would otherwise leak.
+    /// A `Webhook` trigger's `secret` becomes [`REDACTED_WEBHOOK_SECRET`], and a
+    /// `trigger_kind` that is not valid `TriggerKind` JSON is replaced by the same
+    /// placeholder, since it may still hold a secret. Engine code that arms listeners
+    /// needs the real secret and reads rows straight from `SchedulerDb`.
     pub fn redacted(&self) -> Self {
-        let mut row = self.clone();
-        if let Ok(TriggerKind::Webhook { port, path, method, dedup_window_secs, validate_timestamp, .. }) =
-            serde_json::from_str::<TriggerKind>(&row.trigger_kind)
-        {
-            let redacted_trigger = TriggerKind::Webhook {
-                port,
-                path,
-                method,
-                secret: REDACTED_WEBHOOK_SECRET.to_string(),
-                dedup_window_secs,
-                validate_timestamp,
-            };
-            if let Ok(json) = serde_json::to_string(&redacted_trigger) {
-                row.trigger_kind = json;
+        let trigger_kind = match serde_json::from_str::<TriggerKind>(&self.trigger_kind) {
+            Ok(TriggerKind::Webhook { port, path, method, dedup_window_secs, validate_timestamp, .. }) => {
+                serde_json::to_string(&TriggerKind::Webhook {
+                    port,
+                    path,
+                    method,
+                    secret: REDACTED_WEBHOOK_SECRET.to_string(),
+                    dedup_window_secs,
+                    validate_timestamp,
+                })
+                .unwrap_or_else(|_| REDACTED_WEBHOOK_SECRET.to_string())
             }
-        }
-        row
+            Ok(_) => self.trigger_kind.clone(),
+            Err(_) => REDACTED_WEBHOOK_SECRET.to_string(),
+        };
+        Self { trigger_kind, ..self.clone() }
     }
 }
 
@@ -175,20 +144,11 @@ pub struct SchedulerStatusEvent {
     /// `"interval" | "cron" | "once" | "webhook" | "manual" | "plugin"`.
     /// `None` when the job row is missing or its stored trigger can't be parsed.
     pub trigger_type:  Option<String>,
-    /// Full `WorkflowResult`. Populated **only** on the post-run emission inside
-    /// `fire_once_with_vars` (status `"waiting"` on workflow success, `"error"`
-    /// on workflow failure). `None` everywhere else this event is constructed —
-    /// `runner.rs`'s `emit_waiting`/`emit_error`/`emit_done_async` (and their
-    /// sync/async siblings) and `SchedulerDaemon::emit_status` in
-    /// `scheduler/mod.rs` all set it to `None` explicitly, including the
-    /// re-arm `"waiting"` event and the genuine one-shot `"done"` status.
-    /// (Verified by reading every `SchedulerStatusEvent { .. }` construction
-    /// site in `runner.rs` and `mod.rs`.)
+    /// The full `WorkflowResult`, set only on the post-run emission in `fire_once_with_vars`.
     pub last_result:   Option<serde_json::Value>,
 }
 
-/// Returned as structured JSON so the frontend can pattern-match and show
-/// the three-option modal rather than a generic error toast.
+/// Lets the frontend show the port-conflict modal instead of a generic error toast.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortConflict {
     pub port:                    u16,
@@ -274,14 +234,6 @@ mod tests {
     }
 
     #[test]
-    fn redacted_leaves_non_webhook_triggers_untouched() {
-        let trigger = TriggerKind::Cron { expr: "0 * * * *".to_string() };
-        let row      = row_with_trigger(&trigger);
-        let redacted = row.redacted();
-        assert_eq!(redacted.trigger_kind, row.trigger_kind);
-    }
-
-    #[test]
     fn webhook_json_predating_dedup_window_secs_deserializes_with_default_zero() {
         let legacy_json = r#"{"kind":"webhook","port":3456,"path":"/hook","method":"POST","secret":"s"}"#;
         let trigger: TriggerKind = serde_json::from_str(legacy_json)
@@ -310,5 +262,15 @@ mod tests {
         assert_eq!(redacted.run_count, row.run_count);
         assert_eq!(redacted.last_error, row.last_error);
         assert_eq!(redacted.created_at, row.created_at);
+        assert_eq!(redacted.trigger_kind, row.trigger_kind);
+    }
+
+    #[test]
+    fn redacted_replaces_an_unparseable_trigger_kind() {
+        let mut row = row_with_trigger(&TriggerKind::Manual);
+        row.trigger_kind = r#"{"kind":"webhook","secret":"super-secret-value"}"#.to_string();
+        let redacted = row.redacted();
+        assert_eq!(redacted.trigger_kind, REDACTED_WEBHOOK_SECRET);
+        assert_eq!(redacted.trigger_type(), None);
     }
 }

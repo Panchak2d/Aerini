@@ -3,6 +3,13 @@ services:
     build: .
     ports:
       - "127.0.0.1:7700:7700"   # bind to localhost only — use Caddy or Nginx for TLS
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - aerini_data:/data
     environment:

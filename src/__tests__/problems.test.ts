@@ -86,6 +86,38 @@ describe("reference problems", () => {
   });
 });
 
+describe("reference problems, repeated names and keys", () => {
+  it("missing_field_fix_rewrites_the_field_segment_not_a_later_segment_with_the_same_text", () => {
+    const c = canvasOf([node("a", "Summarize", {}, { out: SUMMARY }), node("b", "Notify", { body: "{{Summarize.output.titel.titel}}" })], [["a", "b"]]);
+    const [p] = collectReferenceProblems(c as never);
+    expect(p.kind).toBe("missing-field");
+    expect(p.fix?.after).toBe("{{Summarize.output.title.titel}}");
+  });
+
+  it("missing_field_fix_keeps_an_index_after_the_field", () => {
+    const c = canvasOf([node("a", "Summarize", {}, { out: SUMMARY }), node("b", "Notify", { body: "{{ Summarize.output.contnt[0] }}" })], [["a", "b"]]);
+    const [p] = collectReferenceProblems(c as never);
+    expect(p.fix?.after).toBe("{{ Summarize.output.content[0] }}");
+  });
+
+  it("a_note_with_the_same_name_as_a_node_is_not_a_duplicate_and_not_a_reference_target", () => {
+    const c = canvasOf([
+      node("note", "Summarize", {}, { type: "note" }),
+      node("a", "Summarize", {}, { out: SUMMARY }),
+      node("b", "Notify", { body: "{{Summarize.output.content}}" }),
+    ], [["a", "b"]]);
+    expect(collectReferenceProblems(c as never)).toEqual([]);
+
+    const onlyNote = canvasOf([node("note", "Ghost", {}, { type: "note" }), node("b", "Notify", { body: "{{Ghost.output.x}}" })]);
+    expect(collectReferenceProblems(onlyNote as never).map(p => p.kind)).toEqual(["unknown-node"]);
+  });
+
+  it("a_field_that_is_really_the_start_of_an_expression_is_not_reported_missing", () => {
+    const c = canvasOf([node("a", "Summarize", {}, { out: SUMMARY }), node("b", "Notify", { body: "{{Summarize.output.content + Other.output.x}}" })], [["a", "b"]]);
+    expect(collectReferenceProblems(c as never).filter(p => p.kind === "missing-field")).toEqual([]);
+  });
+});
+
 describe("runtime problems from the last run log", () => {
   it("an_empty_field_warning_in_the_log_points_at_the_field_and_proposes_a_real_path", () => {
     const c = canvasOf([node("a", "Fetch", {}, { out: { properties: { body: {} } } }), node("b", "Notify", { body: "{{Fetch.output.bdy}}" })], [["a", "b"]]);
