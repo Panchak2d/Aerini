@@ -28,7 +28,7 @@ crate-type = ["cdylib"]
 # 0.10.0+wasi-0.3.2 is a stable WASI 0.3 release (not an -rc build). Its WIT differs
 # from 0.3.0 only in version strings, and the host's component linker resolves
 # the guest's @0.3.2 imports against its @0.3.0 WASI by semver compatibility.
-wasip3 = { version = "0.10.0", features = ["wit-bindgen-macros", "async-spawn"] }
+wasip3 = { version = "0.11.0", features = ["wit-bindgen-macros", "async-spawn"] }
 # Parses the trigger's own JSON config string (wit/node.wit's `trigger.events`
 # doc comment). Pure-Rust, no OS-specific syscalls -- compiles cleanly to
 # wasm32-wasip2.
