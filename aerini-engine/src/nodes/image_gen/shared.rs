@@ -16,6 +16,15 @@ pub(super) fn network_err(e: reqwest::Error) -> NodeError {
     }
 }
 
+/// A reference image the node cannot send. Raised before any request, so a
+/// billed call never runs with the image silently left out.
+pub(super) fn invalid_reference(idx: usize, why: &str, vendor: &str) -> NodeError {
+    NodeError::unrecoverable(
+        "INVALID_REFERENCE_IMAGE",
+        format!("Reference image {} is not usable ({}). Nothing was sent to {}.", idx + 1, why, vendor),
+    )
+}
+
 /// Strip a "data:<mime>;base64," prefix if present.
 /// DATA CONTRACT requires raw base64 without any data: URI prefix.
 pub(super) fn strip_data_uri_prefix(s: &str) -> &str {
@@ -191,7 +200,8 @@ pub(super) async fn fetch_image_bytes(
 /// prompt, a job that may still be running (timeout, poll failure) or a
 /// connection that is down. Failures that are specific to one image (a failed
 /// job, a rate limit, a bad download, a safety block on one result) let the
-/// loop go on.
+/// loop go on; [`ImageRun::failed`] still stops it on a bad download while no
+/// image has arrived.
 pub(super) fn stops_the_loop(code: &str) -> bool {
     matches!(
         code,
@@ -235,12 +245,15 @@ impl ImageRun {
         self.files.push(file);
     }
 
-    /// Records a failed image and returns true when the loop must stop.
+    /// Records a failed image and returns true when the loop must stop. A
+    /// download that fails before any image has arrived stops it too: the
+    /// jobs are already paid for, and a delivery host that is blocked fails
+    /// every image the same way.
     pub(super) fn failed(&mut self, index: usize, e: NodeError) -> bool {
         let msg = format!("{} {}/{} failed: [{}] {}", self.label, index + 1, self.n, e.code, e.message);
         self.logs.push(msg.clone());
         self.failures.push(msg);
-        let stop = stops_the_loop(&e.code);
+        let stop = stops_the_loop(&e.code) || (e.code == "DOWNLOAD_ERROR" && self.files.is_empty());
         if stop && index + 1 < self.n {
             self.logs.push(format!(
                 "Stopped after image {} of {}: [{}] makes further images pointless. The remaining {} were not requested.",
@@ -559,6 +572,21 @@ mod tests {
         let out = run.finish("src");
         assert_eq!(out.error.as_ref().unwrap().code, "TIMEOUT");
         assert!(out.logs.iter().any(|l| l.contains("Stopped after image 1 of 3") && l.contains("remaining 2")), "{:?}", out.logs);
+    }
+
+    #[test]
+    fn a_failed_download_stops_the_loop_only_while_no_image_has_arrived() {
+        let download_failed = || NodeError::unrecoverable("DOWNLOAD_ERROR", "HTTP 403");
+
+        let mut run = ImageRun::new("X image", 4);
+        assert!(run.failed(0, download_failed()));
+        let out = run.finish("src");
+        assert_eq!(out.error.as_ref().unwrap().code, "DOWNLOAD_ERROR");
+        assert!(out.logs.iter().any(|l| l.contains("Stopped after image 1 of 4") && l.contains("remaining 3")), "{:?}", out.logs);
+
+        let mut run = ImageRun::new("X image", 4);
+        run.generated(0, json!({"filename": "a"}));
+        assert!(!run.failed(1, download_failed()));
     }
 
     #[test]

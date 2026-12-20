@@ -10,6 +10,8 @@ This page covers the mechanism behind a workflow's `schema_version` field and th
 
 The optional top-level `annotations` list (sticky notes and group frames) was added without changing `schema_version`: it defaults to empty and is left out of a saved file when empty, so no migration is needed and every existing file still loads. A build from before the list existed ignores it when opening a file and drops it when the file is saved again, which is how such builds already treated notes.
 
+Any new optional top-level field follows the same rule: with a default and no version bump, every existing file still loads and no migration is needed, but a build from before the field ignores it on open and drops it on the next save. A field whose loss in an older build would be a problem gets a new `schema_version` and a migration instead.
+
 `migration.rs`'s `CURRENT_VERSION` is `"1.0"`, and its list of registered migrations is empty. This table has one row because the format hasn't changed since it was introduced, not because earlier rows were left out.
 
 ## The migration engine

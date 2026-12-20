@@ -5,7 +5,7 @@ use crate::error::NodeError;
 use crate::model::NodeOutput;
 use crate::nodes::util::{decode_file_data, read_json_response_capped, MAX_JSON_RESPONSE_BYTES};
 
-use super::shared::{network_err, strip_data_uri_prefix, ImageRun};
+use super::shared::{invalid_reference, network_err, strip_data_uri_prefix, ImageRun};
 
 // -- OpenAI GPT Image (gpt-image-1 and gpt-image-2) --------------------------
 //
@@ -41,13 +41,6 @@ struct RefImage {
     mime:     &'static str,
 }
 
-fn invalid_reference(idx: usize, why: &str) -> NodeError {
-    NodeError::unrecoverable(
-        "INVALID_REFERENCE_IMAGE",
-        format!("Reference image {} is not usable ({}). Nothing was sent to OpenAI.", idx + 1, why),
-    )
-}
-
 /// Decodes every reference image before any request is sent, so a bad one
 /// fails the node instead of being dropped from a call that is still billed.
 fn decode_reference_images(ref_images: &[Value]) -> Result<Vec<RefImage>, NodeError> {
@@ -56,9 +49,9 @@ fn decode_reference_images(ref_images: &[Value]) -> Result<Vec<RefImage>, NodeEr
         .enumerate()
         .map(|(idx, img)| {
             let bytes = decode_file_data(img["data"].as_str().unwrap_or(""))
-                .map_err(|e| invalid_reference(idx, &e))?;
+                .map_err(|e| invalid_reference(idx, &e, "OpenAI"))?;
             if bytes.is_empty() {
-                return Err(invalid_reference(idx, "no data"));
+                return Err(invalid_reference(idx, "no data", "OpenAI"));
             }
             let mime = match img["mime_type"].as_str().unwrap_or("image/png") {
                 "image/jpeg" => "image/jpeg",

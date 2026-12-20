@@ -30,4 +30,4 @@ tokio = { version = "1.0", features = ["macros", "rt-multi-thread"] }
 [dev-dependencies]
 axum = { version = "0.8", features = ["tokio"] }
 rmcp = { version = "=3.9.0", default-features = false, features = ["client", "transport-child-process"] }
-tokio = { version = "1.0", features = ["macros", "rt-multi-thread", "net", "time", "process"] }
+tokio = { version = "1.0", features = ["net", "time", "process"] }

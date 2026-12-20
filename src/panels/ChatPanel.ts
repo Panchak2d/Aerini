@@ -91,6 +91,21 @@ interface ChatSession {
 
 interface ChatStore { sessions: ChatSession[]; activeId: string; }
 
+interface WebhookTarget { port: number; path: string; secret: string; validateTimestamp: boolean; }
+
+const WEBHOOK_REJECTION_HINTS: Record<number, string> = {
+  400: "the Webhook needs an x-webhook-timestamp header",
+  401: "wrong secret or timestamp",
+  404: "path not found",
+  405: "the Webhook does not accept POST; set its method to POST or ANY",
+  413: "message too large",
+};
+
+function describeWebhookRejection(status: number): string {
+  const hint = WEBHOOK_REJECTION_HINTS[status];
+  return `The workflow's Webhook rejected the message (HTTP ${status}${hint ? `: ${hint}` : ""}).`;
+}
+
 /**
  * What the backend is known to hold for one session. Messages are only ever
  * appended in the UI, so the backend copy is the messages in `syncedIds`.
@@ -107,14 +122,11 @@ interface SessionSync {
 /**
  * Chat Panel.
  *
- * IMPORTANT — message flow does NOT use the webhook's HTTP response.
- * The Webhook node (aerini-engine/src/nodes/webhook.rs, scheduler/runner.rs)
- * always replies "OK" over HTTP regardless of what the workflow produces —
- * there is no code path that holds the connection open for a result. The
- * actual reply arrives asynchronously as a `scheduler-status` Tauri event
- * with `last_result.node_outputs[<Output node id>]` once the background run
- * completes. `fetch()` below is fire-and-forget; resolution happens in
- * onSchedulerStatus().
+ * The reply does not come from the Webhook's HTTP response, which only
+ * acknowledges the request (a non-2xx status is shown as a failure). The
+ * reply arrives as a `scheduler-status` event carrying
+ * `last_result.node_outputs[<Output node id>]` once the run closes, and is
+ * resolved in onSchedulerStatus().
  */
 export class ChatPanel {
   private el:           HTMLElement;
@@ -156,6 +168,12 @@ export class ChatPanel {
   // tracks whether we still owe a render for an outstanding request.
   private awaitingReply  = false;
   private replyPending   = false;
+  /** Set once a "running" status event shows the outstanding request started a run; only a run's own closing event may answer it. */
+  private runStarted     = false;
+  /** Bumped by every send and every cancel, so a send that was cancelled while it awaited can tell and stop. */
+  private sendSeq        = 0;
+  /** True while a session is being deleted or cleared, so no second session change or send interleaves with it. */
+  private sessionOpBusy  = false;
   /** Set once the user presses Stop, so the run's closing status event is discarded instead of rendered as a reply. Reset on the next send. */
   private stopRequested  = false;
   /** Workflow the outstanding request was sent to; Stop targets it even if the user has since switched workflows. */
@@ -502,13 +520,15 @@ export class ChatPanel {
     return false;
   }
 
-  private findWebhookConfig(): { port: number; path: string } | null {
+  private findWebhookConfig(): WebhookTarget | null {
     for (const n of this.canvas.nodes.values()) {
       if (n.data.node_type_id === NODE_IDS.WEBHOOK) {
         const cfg  = n.data.config;
         const port = Number(cfg["port"]) || 3456;
-        const path = typeof cfg["path"] === "string" && cfg["path"] ? (cfg["path"] as string) : "/webhook";
-        return { port, path };
+        const rawPath = typeof cfg["path"] === "string" ? cfg["path"].trim() : "";
+        const path = !rawPath ? "/webhook" : rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+        const secret = typeof cfg["secret"] === "string" ? cfg["secret"] : "";
+        return { port, path, secret, validateTimestamp: cfg["validate_timestamp"] === true };
       }
     }
     return null;
@@ -768,11 +788,12 @@ export class ChatPanel {
     if (this.replyPending && evt.status === "stopped") {
       this.cancelPending();
     }
+    if (this.replyPending && evt.status === "running") this.runStarted = true;
     if (this.replyPending && this.stopRequested && (evt.status === "waiting" || evt.status === "error")) {
       this.cancelPending();
       this.refreshRunningState();
     }
-    if (this.replyPending && (evt.status === "waiting" || evt.status === "error")) {
+    if (this.replyPending && this.runStarted && (evt.status === "waiting" || evt.status === "error")) {
       this.resolvePending(evt);
     }
   }
@@ -934,7 +955,7 @@ export class ChatPanel {
       this.toast(`Message exceeds the ${this.chatSettings.max_message_length}-character limit.`, "error");
       return;
     }
-    if (this.awaitingReply) return;
+    if (this.awaitingReply || this.sessionOpBusy) return;
     if (!this.schedulerRunning) { this.refreshRunningState(); return; }
 
     const webhook = this.findWebhookConfig();
@@ -959,7 +980,9 @@ export class ChatPanel {
 
     this.awaitingReply      = true;
     this.replyPending       = true;
+    this.runStarted         = false;
     this.stopRequested      = false;
+    const sendId            = ++this.sendSeq;
     this.pendingRunWorkflowId = this.wfManager.currentId;
     this.inputEl.disabled   = true;
     this.syncSendButton();
@@ -972,17 +995,28 @@ export class ChatPanel {
     if (attachments.length > 0) payload.attachments = attachments;
 
     await this.refreshActiveWebhookPort();
+    if (sendId !== this.sendSeq) return;
 
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (webhook.secret) headers["x-webhook-secret"] = webhook.secret;
+    if (webhook.validateTimestamp) headers["x-webhook-timestamp"] = String(Math.floor(Date.now() / 1000));
+
+    let response: Response;
     try {
       const port = this.activeWebhookPort ?? webhook.port;
-      await fetch(`http://127.0.0.1:${port}${webhook.path}`, {
+      response = await fetch(`http://127.0.0.1:${port}${webhook.path}`, {
         method:  "POST",
-        headers: { "content-type": "application/json" },
+        headers,
         body:    JSON.stringify(payload),
       });
     } catch {
-      this.replyPending = false; // request never sent — no event will ever resolve it
+      if (sendId !== this.sendSeq) return;
       this.failPending("Could not reach the workflow's webhook. Is it still running?", true);
+      return;
+    }
+    if (sendId !== this.sendSeq) return;
+    if (!response.ok) {
+      this.failPending(describeWebhookRejection(response.status));
       return;
     }
 
@@ -1047,11 +1081,13 @@ export class ChatPanel {
   private failPending(message: string, restartRetry = false): void {
     this.clearPendingTimer();
     this.awaitingReply = false;
+    this.replyPending  = false; // the request failed, so no event will ever resolve it
     this.refreshRunningState();
     this.replaceTypingBubbleWithError(message, true, restartRetry);
   }
 
   private cancelPending(): void {
+    this.sendSeq++;
     this.clearPendingTimer();
     this.awaitingReply = false;
     this.replyPending  = false;
@@ -1714,34 +1750,41 @@ export class ChatPanel {
   }
 
   private async deleteSession(id: string): Promise<void> {
+    if (this.awaitingReply) { this.toast("Wait for the current reply before deleting a session.", "info"); return; }
+    if (this.sessionOpBusy) return;
     if (this.store.sessions.length <= 1) { this.toast("Can't delete the only session.", "info"); return; }
+    this.sessionOpBusy = true;
     try {
-      await clearChatSession(id);
-    } catch (e) {
-      console.error("Aerini: clearChatSession failed", e);
-      this.toast("Could not clear AI memory on the backend — session was deleted locally.", "error");
-    }
-    if (this.pendingSwitchId === id) this.cancelPendingSwitch();
-    const wasActive = this.store.activeId === id;
-    this.store.sessions = this.store.sessions.filter(s => s.id !== id);
-    const deletion = this.deleteStoredSession(id);
-    this.syncState.delete(id);
-    if (wasActive) this.store.activeId = "";
+      try {
+        await clearChatSession(id);
+      } catch (e) {
+        console.error("Aerini: clearChatSession failed", e);
+        this.toast("Could not clear AI memory on the backend — session was deleted locally.", "error");
+      }
+      if (this.pendingSwitchId === id) this.cancelPendingSwitch();
+      const wasActive = this.store.activeId === id;
+      this.store.sessions = this.store.sessions.filter(s => s.id !== id);
+      const deletion = this.deleteStoredSession(id);
+      this.syncState.delete(id);
+      if (wasActive) this.store.activeId = "";
 
-    if (wasActive) {
-      await this.activateSession(this.store.sessions[0].id);
-    } else if (this.pendingSwitchId === null) {
-      this.renderSessionLabel();
-      this.renderMessages();
+      if (wasActive) {
+        await this.activateSession(this.store.sessions[0].id);
+      } else if (this.pendingSwitchId === null) {
+        this.renderSessionLabel();
+        this.renderMessages();
+      }
+      try {
+        await deletion;
+      } catch (e) {
+        console.error("Aerini: deleteChatSession failed", e);
+        this.toast("Could not remove the session from storage — it may reappear after restart.", "error");
+      }
+      this.persist();
+      this.renderSessionMenu();
+    } finally {
+      this.sessionOpBusy = false;
     }
-    try {
-      await deletion;
-    } catch (e) {
-      console.error("Aerini: deleteChatSession failed", e);
-      this.toast("Could not remove the session from storage — it may reappear after restart.", "error");
-    }
-    this.persist();
-    this.renderSessionMenu();
   }
 
   private toggleSessionMenu(): void {
@@ -1761,6 +1804,8 @@ export class ChatPanel {
    * clearChatSession call for the session-menu delete path.)
    */
   private async handleClear(): Promise<void> {
+    if (this.sessionOpBusy) return;
+    this.sessionOpBusy = true;
     const clearBtn = document.getElementById("btn-chat-clear") as HTMLButtonElement | null;
     const clearLabel = clearBtn?.textContent;
     if (clearBtn) { clearBtn.disabled = true; clearBtn.textContent = "Clearing…"; }
@@ -1791,6 +1836,7 @@ export class ChatPanel {
       this.renderMessages();
     } finally {
       if (clearBtn) { clearBtn.disabled = false; clearBtn.textContent = clearLabel ?? "Clear"; }
+      this.sessionOpBusy = false;
     }
   }
 

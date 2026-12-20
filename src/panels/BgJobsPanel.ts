@@ -1,7 +1,8 @@
 import type { WorkflowManager } from "../workflow-manager";
 import type { RunManager } from "../run-manager";
 import { getBgJobs, removeBgJob } from "../run-manager";
-import { stopScheduledWorkflow, startScheduledWorkflow, parseSchedulerError } from "../ipc/workflow";
+import { stopScheduledWorkflow } from "../ipc/workflow";
+import { startWithPortFallback, describeSchedulerError } from "../scheduler-actions";
 import { updateActivityBadge, updateBgRunningState } from "../sidebar-sections";
 import { formatDuration } from "../monitor-helpers";
 
@@ -10,29 +11,40 @@ type Toast = (msg: string, type: "success" | "error" | "info") => void;
 const _countdownIntervals = new Map<string, ReturnType<typeof setInterval>>();
 let _renderBgJobsTimer: ReturnType<typeof setTimeout> | null = null;
 
+/** The filter and search the sidebar currently shows; they live only in its DOM. */
+function readBgFilter(): { filterStatus: string; filterQuery: string } {
+  return {
+    filterStatus: document.getElementById("btn-bg-filter")?.dataset.filter ?? "all",
+    filterQuery:  (document.getElementById("bg-search") as HTMLInputElement | null)?.value.toLowerCase().trim() ?? "",
+  };
+}
+
+// The status and query parameters are ignored: every render reads the live
+// filter, so an event-driven redraw cannot drop it.
 export function renderBgJobsDebounced(
   wfManager:    WorkflowManager,
   runManager:   RunManager,
-  filterStatus  = "all",
-  filterQuery   = "",
+  _status?:     string,
+  _query?:      string,
   toastFn?:     Toast,
 ): void {
   if (_renderBgJobsTimer !== null) clearTimeout(_renderBgJobsTimer);
   _renderBgJobsTimer = setTimeout(() => {
     _renderBgJobsTimer = null;
-    renderBgJobs(wfManager, runManager, filterStatus, filterQuery, toastFn);
+    renderBgJobs(wfManager, runManager, undefined, undefined, toastFn);
   }, 60);
 }
 
 export function renderBgJobs(
   wfManager:    WorkflowManager,
   runManager:   RunManager,
-  filterStatus  = "all",
-  filterQuery   = "",
+  _status?:     string,
+  _query?:      string,
   toastFn?:     Toast,
 ): void {
   const list = document.getElementById("bg-jobs-list");
   if (!list) return;
+  const { filterStatus, filterQuery } = readBgFilter();
 
   let jobs = getBgJobs();
 
@@ -130,8 +142,9 @@ export function renderBgJobs(
         stopBtn.disabled = true;
         try {
           await stopScheduledWorkflow(job.id);
-        } catch {
+        } catch (err) {
           stopBtn.disabled = false; // event updates handle the success case; on failure, nothing else will
+          toastFn?.(`Could not stop "${job.name}": ${describeSchedulerError(err)}`, "error");
         }
       });
       actions.appendChild(stopBtn);
@@ -145,15 +158,13 @@ export function renderBgJobs(
         e.stopPropagation();
         restartBtn.disabled = true;
         try {
-          await startScheduledWorkflow(job.id);
+          const busyPort = await startWithPortFallback(job.id);
+          if (busyPort !== null) {
+            toastFn?.(`Port ${busyPort} was busy — "${job.name}" started on a different port instead.`, "info");
+          }
         } catch (err) {
           restartBtn.disabled = false;
-          const parsed = parseSchedulerError(String(err));
-          if (parsed.error_kind === "workflow_not_found") {
-            toastFn?.(`Cannot restart "${job.name}" — workflow was deleted`, "error");
-          } else {
-            toastFn?.(`Restart failed: ${(parsed as { message?: string }).message ?? String(err)}`, "error");
-          }
+          toastFn?.(`Could not restart "${job.name}": ${describeSchedulerError(err)}`, "error");
         }
       });
       actions.appendChild(restartBtn);
@@ -181,15 +192,12 @@ export function renderBgJobs(
       item.style.pointerEvents = "none";
       try {
         await wfManager.handleLoad(job.id);
-      } catch {
-        toastFn?.("Workflow no longer exists", "error");
-        item.classList.add("bg-job-item--stale");
-        return;
       } finally {
         item.style.opacity = "";
         item.style.pointerEvents = "";
       }
-      runManager.openHistoryDrawer();
+      // handleLoad reports its own failures and resolves either way: only open the history of a workflow that is actually on the canvas.
+      if (wfManager.currentId === job.id) runManager.openHistoryDrawer();
     });
 
     list.appendChild(item);

@@ -5,7 +5,7 @@ use crate::error::NodeError;
 use crate::model::NodeOutput;
 use crate::nodes::util::read_json_response_capped;
 
-use super::shared::{network_err, strip_data_uri_prefix, mime_to_ext, ImageRun};
+use super::shared::{invalid_reference, network_err, strip_data_uri_prefix, mime_to_ext, ImageRun};
 
 // -- NanoBanana (Google Gemini image models) ---------------------------------
 //
@@ -66,6 +66,10 @@ pub(super) async fn gen_nano_banana(
     ref_images: &[Value],
     source: &str,
 ) -> NodeOutput {
+    if let Some(idx) = ref_images.iter().position(|img| strip_data_uri_prefix(img["data"].as_str().unwrap_or("")).is_empty()) {
+        return NodeOutput::failure(invalid_reference(idx, "no data", "Google"));
+    }
+
     let stem = format!("{}_{}", source, Utc::now().timestamp_millis());
     let mut run = ImageRun::new("NanoBanana image", n);
 
@@ -199,9 +203,7 @@ async fn call_nano_banana_once(
     // Source: ai.google.dev/gemini-api/docs/image-generation, June 2026.
     let mut parts: Vec<Value> = Vec::new();
     for img in ref_images {
-        let data = img["data"].as_str().unwrap_or("");
-        let clean = strip_data_uri_prefix(data);
-        if clean.is_empty() { continue; }
+        let clean = strip_data_uri_prefix(img["data"].as_str().unwrap_or(""));
         let mime = img["mime_type"].as_str().unwrap_or("image/png");
         parts.push(json!({ "inlineData": { "mimeType": mime, "data": clean } }));
     }
@@ -340,6 +342,21 @@ mod tests {
         }
         let e = gemini_api_error(429, "slow down");
         assert_eq!((e.code.as_str(), e.recoverable), ("RATE_LIMITED", true));
+    }
+
+    #[tokio::test]
+    async fn an_empty_reference_image_fails_before_any_request_is_sent() {
+        let good = json!({ "data": "data:image/png;base64,QUJD", "mime_type": "image/png" });
+        for bad in [json!({ "data": "" }), json!({ "data": "data:image/png;base64," }), json!({})] {
+            let out = gen_nano_banana(
+                reqwest::Client::new(), DEFAULT_GEMINI_MODEL, "a cat", 2, "1:1", "key", &[good.clone(), bad], "nano_banana",
+            ).await;
+            let e = out.error.expect("must fail");
+            assert_eq!(e.code, "INVALID_REFERENCE_IMAGE");
+            assert!(!e.recoverable);
+            assert!(e.message.contains("Reference image 2") && e.message.contains("Nothing was sent to Google"), "{}", e.message);
+            assert!(out.logs.is_empty(), "{:?}", out.logs);
+        }
     }
 
     #[test]

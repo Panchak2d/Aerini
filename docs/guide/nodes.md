@@ -641,7 +641,7 @@ Generate images from a text prompt. Cloud providers: GPT Image 1/2 (OpenAI), Nan
 
 **Downloads (Flux, ComfyUI):** an image is downloaded after the job finishes. A reply that is not a success, an empty one, or one whose `Content-Type` is text, JSON or XML (an error page served with a 2xx status) fails the node with `DOWNLOAD_ERROR`; it is never returned as an image. A missing or `application/octet-stream` type is accepted. A network error, a body that breaks off part-way, `408`, `429` or `5xx` is tried up to three times with a short wait; any other status fails at once. If any ComfyUI image cannot be downloaded the whole node fails. Flux links expire after 10 minutes.
 
-**More than one image (`n`):** images are requested one after another. The loop stops, and says so in the log, after a bad or restricted key, no credits or quota, a blocked prompt, a location Google does not serve, a connection failure, or a timeout or poll failure (the provider may still be running, and billing, that job). A failure that concerns one image only (a failed job, a rate limit, a bad download, a blocked result) is skipped and the rest run. Images already made are returned with the error noted in the log.
+**More than one image (`n`):** images are requested one after another. The loop stops, and says so in the log, after a bad or restricted key, no credits or quota, a blocked prompt, a location Google does not serve, a connection failure, or a timeout or poll failure (the provider may still be running, and billing, that job). A failure that concerns one image only (a failed job, a rate limit, a blocked result) is skipped and the rest run. A download that fails before any image has arrived stops the loop too, since every job is already paid for and a blocked delivery host fails them all; once one image has arrived, a failed download is skipped. Images already made are returned with the error noted in the log.
 
 **Failures worth knowing:**
 
@@ -659,7 +659,7 @@ Generate images from a text prompt. Cloud providers: GPT Image 1/2 (OpenAI), Nan
 | `RESPONSE_TOO_LARGE` | GPT Image, Automatic1111, ComfyUI | GPT Image: one image passed the 10 MB response limit and was discarded; lower **Size** or **Quality**. Automatic1111: the reply (every image of the batch, plus the grid) passed 10 MB after the server had generated it all; lower **N**, **Width** or **Height**. ComfyUI: the images of one run together passed 128 MiB; save fewer or smaller images in the workflow. |
 | `TOO_MANY_REFERENCE_IMAGES` | GPT Image, Nano Banana | More than 16 reference images. Nothing is sent. |
 | `INVALID_BASE_URL` | Automatic1111, ComfyUI | **Base URL** is not an `http` or `https` URL with a host (for example `localhost:7860` without `http://`). |
-| `INVALID_REFERENCE_IMAGE` | GPT Image | A reference image is empty or not valid base64. Nothing is sent. |
+| `INVALID_REFERENCE_IMAGE` | GPT Image, Nano Banana | A reference image is empty (GPT Image also refuses one that is not valid base64). Nothing is sent. |
 | `VALIDATION_ERROR` | ComfyUI | ComfyUI refused the workflow (HTTP 400). The message names the failing nodes and why, for example a missing model file. |
 
 **Flux key:** the BFL key is sent only to the job's polling URL when that is an `https` address on `bfl.ai` or a subdomain (BFL names its global and regional hosts there). Any other polling URL ends the node with `SSRF_BLOCKED` and no key is sent.
