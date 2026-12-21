@@ -268,8 +268,7 @@ impl WorkflowExecutor {
 
     /// Disable the Database node. When true, any DatabaseNode returns a
     /// DATABASE_DISABLED error immediately without opening any connection.
-    /// Recommended for multi-tenant API deployments due to RUSTSEC-2023-0071
-    /// (RSA Marvin timing side-channel in sqlx-mysql) and SSRF surface reduction.
+    /// Recommended for multi-tenant API deployments to reduce the SSRF surface.
     pub fn with_database_disabled(mut self, disabled: bool) -> Self {
         self.config = self.config.with_database_disabled(disabled);
         self

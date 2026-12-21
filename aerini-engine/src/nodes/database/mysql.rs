@@ -18,7 +18,8 @@ pub(super) async fn mysql_run(
             return NodeOutput::failure(NodeError::unrecoverable("QUERY_NOT_READ_ONLY", e));
         }
     }
-    let mut q = sqlx::query(query);
+    // The node runs the workflow author's own SQL by design; the literal and read-only checks run before this and values go through binds.
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(query));
     for p in params {
         q = mysql_bind_one(q, p);
     }
@@ -98,7 +99,7 @@ async fn mysql_kill_query(pool: &sqlx::MySqlPool, connection_id: u64) {
             return;
         }
     };
-    if let Err(e) = sqlx::query(&format!("KILL QUERY {}", connection_id))
+    if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(format!("KILL QUERY {}", connection_id)))
         .execute(&mut *conn)
         .await
     {

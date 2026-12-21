@@ -1341,7 +1341,7 @@ mod input_tests {
 
 #[cfg(test)]
 mod connection_target_tests {
-    use super::pool::{check_sqlx_target, pinned_addresses};
+    use super::pool::{check_sqlx_target, pg_attempts, pinned_addresses};
     use crate::nodes::util::SsrfPolicy;
     use std::net::IpAddr;
 
@@ -1350,6 +1350,7 @@ mod connection_target_tests {
         let blocked = [
             ("postgres://u@8.8.8.8/db?host=169.254.169.254", false),
             ("postgres://u@8.8.8.8/db?hostaddr=169.254.169.254", false),
+            ("postgres://u@8.8.8.8/db?hostaddr=8.8.8.8&hostaddr=169.254.169.254", false),
             ("postgres://u@8.8.8.8/db?host=2130706433", false),
             ("postgres://u@8.8.8.8/db?host=::1", false),
             ("postgres://u@8.8.8.8/db?host=/var/run/postgresql", false),
@@ -1369,6 +1370,7 @@ mod connection_target_tests {
         assert!(check_sqlx_target("postgres://u@8.8.8.8/db", false, SsrfPolicy::Strict).await.is_ok());
         assert!(check_sqlx_target("mysql://u@[2001:4860:4860::8888]/db", true, SsrfPolicy::Strict).await.is_ok());
         assert!(check_sqlx_target("postgres://u@8.8.8.8/db?host=10.0.0.5", false, SsrfPolicy::Strict).await.is_err());
+        assert!(check_sqlx_target("postgres://u@10.0.0.5/db?hostaddr=8.8.8.8", false, SsrfPolicy::Strict).await.is_ok());
         assert!(check_sqlx_target("postgres://u@8.8.8.8/db?host=10.0.0.5", false, SsrfPolicy::AllowLocal).await.is_ok());
         assert!(
             check_sqlx_target("postgres://u@8.8.8.8/db?host=169.254.169.254", false, SsrfPolicy::AllowLocal)
@@ -1389,9 +1391,9 @@ mod connection_target_tests {
     }
 
     #[tokio::test]
-    async fn the_tls_mode_decides_whether_the_driver_dials_the_name_or_the_checked_address() {
+    async fn only_mysql_identity_verification_leaves_a_host_name_unpinned() {
         let cases = [
-            ("postgres://u@localhost/db?sslmode=verify-full", false, false),
+            ("postgres://u@localhost/db?sslmode=verify-full", false, true),
             ("postgres://u@localhost/db?sslmode=require", false, true),
             ("postgres://u@localhost/db?sslmode=disable", false, true),
             ("postgres://u@localhost/db", false, true),
@@ -1409,5 +1411,55 @@ mod connection_target_tests {
             .unwrap();
         assert_eq!(literal.pinned, [IpAddr::from([8, 8, 8, 8])]);
         assert!(!literal.from_name);
+    }
+
+    #[tokio::test]
+    async fn postgres_dials_the_checked_address_and_sends_the_host_name_to_tls() {
+        use sqlx::ConnectOptions;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("postgres://u@db.invalid:{port}/db?sslmode=verify-full");
+        std::env::set_var("PGHOSTADDR", "192.0.2.1");
+        let options = pg_attempts(&url, &[IpAddr::from([127, 0, 0, 1])]);
+        std::env::remove_var("PGHOSTADDR");
+        let options = options.unwrap().remove(0);
+
+        let server = async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.read_exact(&mut [0u8; 8]).await.unwrap();
+            socket.write_all(b"S").await.unwrap();
+            let mut header = [0u8; 5];
+            socket.read_exact(&mut header).await.unwrap();
+            let mut hello = vec![0u8; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+            socket.read_exact(&mut hello).await.unwrap();
+            hello
+        };
+        let (hello, client) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(server, options.connect())
+        })
+        .await
+        .expect("the driver must dial the pinned address");
+
+        assert!(client.is_err());
+        assert!(hello.windows(10).any(|w| w == b"db.invalid"));
+    }
+
+    #[tokio::test]
+    async fn a_url_hostaddr_is_the_address_dialled_and_the_host_stays_for_tls() {
+        let url = "postgres://u@db.invalid/db?hostaddr=8.8.8.8&sslmode=verify-full";
+        let target = check_sqlx_target(url, false, SsrfPolicy::Strict).await.unwrap();
+        assert_eq!(target.pinned, [IpAddr::from([8, 8, 8, 8])]);
+        let options = pg_attempts(url, &target.pinned).unwrap().remove(0);
+        assert_eq!(options.get_host(), "db.invalid");
+        assert!(format!("{options:?}").contains("hostaddr: Some(8.8.8.8)"));
+
+        for (url, tls_name) in [
+            ("postgres://u@134744072/db", "8.8.8.8"),
+            ("postgres://u@b%C3%BCcher.example/db", "xn--bcher-kva.example"),
+        ] {
+            assert_eq!(pg_attempts(url, &target.pinned).unwrap()[0].get_host(), tls_name);
+        }
     }
 }

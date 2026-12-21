@@ -101,8 +101,7 @@ enum Command {
 
         /// Allow Database nodes (disabled by default, matching `api` mode).
         /// Database nodes can connect to PostgreSQL, MySQL, SQLite, and Redis.
-        /// Disabled by default due to SSRF surface and RUSTSEC-2023-0071
-        /// (RSA timing side-channel in sqlx-mysql). Only enable this flag if
+        /// Disabled by default due to the SSRF surface. Only enable this flag if
         /// you have audited every node in the exported workflow.
         #[arg(long, default_value_t = false)]
         allow_database: bool,
@@ -229,8 +228,7 @@ enum Command {
 
         /// Allow Database nodes (disabled by default in API mode).
         /// Database nodes can connect to PostgreSQL, MySQL, SQLite, and Redis.
-        /// Disabled by default due to SSRF surface and RUSTSEC-2023-0071
-        /// (RSA timing side-channel in sqlx-mysql). Only enable this flag if you
+        /// Disabled by default due to the SSRF surface. Only enable this flag if you
         /// control all workflows running on this server and trust all token holders.
         #[arg(long, default_value_t = false)]
         allow_database: bool,
@@ -612,17 +610,15 @@ async fn serve_mode(ServeArgs { config_path, port_override, bind, trusted_proxy_
         tracing::warn!(
             "Workflow contains a Database node but --allow-database was not set. \
              Database execution is DISABLED. Pass --allow-database only after auditing the \
-             workflow — Database nodes carry SSRF surface and RUSTSEC-2023-0071 (RSA timing \
-             side-channel in sqlx-mysql)."
+             workflow — Database nodes carry SSRF surface."
         );
     }
     if is_public_bind(&bind) && !ssrf_firewall_acknowledged {
         tracing::warn!(
             "aerini-server is bound to {} (non-loopback). \
-             HTTP Request, AI, integration, Redis, Send Email, S3 and plugin HTTP check addresses when they \
-             connect, but Postgres and MySQL connections are only checked before they connect, \
-             so a malicious DNS server can bypass that check (DNS rebinding) unless the connection URL uses \
-             sslmode=verify-full (Postgres) or ssl-mode=VERIFY_IDENTITY (MySQL). \
+             Outbound nodes and plugin HTTP connect to the addresses they checked, except MySQL \
+             URLs with ssl-mode=VERIFY_IDENTITY: those are only checked before they connect, so a \
+             malicious DNS server can bypass that check (DNS rebinding). \
              Configure a host-level egress firewall to block connections to RFC-1918, loopback, \
              link-local, and cloud metadata ranges (e.g. 169.254.169.254). \
              See docs/guide/security.md for recommended iptables/nftables rules. \
@@ -906,8 +902,7 @@ async fn api_mode(cfg: api_server::ServerConfig) {
         eprintln!("│                                                                       │");
         eprintln!("│  Database nodes can connect to any reachable PostgreSQL, MySQL,      │");
         eprintln!("│  SQLite, or Redis endpoint. In multi-tenant deployments this         │");
-        eprintln!("│  expands the SSRF attack surface and exposes a timing side-channel   │");
-        eprintln!("│  in sqlx-mysql (RUSTSEC-2023-0071). Only enable on single-user or   │");
+        eprintln!("│  expands the SSRF attack surface. Only enable on single-user or      │");
         eprintln!("│  fully trusted deployments where you control all token holders.      │");
         eprintln!("└─────────────────────────────────────────────────────────────────────┘");
         eprintln!();
@@ -929,11 +924,11 @@ async fn api_mode(cfg: api_server::ServerConfig) {
         eprintln!("┌─────────────────────────────────────────────────────────────────────┐");
         eprintln!("│  WARNING: SSRF DNS rebinding (TOCTOU) — egress firewall required    │");
         eprintln!("│                                                                     │");
-        eprintln!("│  HTTP Request, AI, integration, Redis, Send Email, S3 and plugin    │");
-        eprintln!("│  nodes check addresses when they connect. Postgres and MySQL        │");
-        eprintln!("│  connections are only checked beforehand, so a malicious DNS server │");
-        eprintln!("│  can bypass that check. Configure a host-level egress firewall that │");
-        eprintln!("│  blocks outbound connections to RFC-1918, loopback, link-local, and │");
+        eprintln!("│  Outbound nodes and plugin HTTP connect to the addresses they       │");
+        eprintln!("│  checked, except MySQL with ssl-mode=VERIFY_IDENTITY, which is      │");
+        eprintln!("│  only checked beforehand, so a malicious DNS server can bypass      │");
+        eprintln!("│  that check. Configure a host-level egress firewall that blocks     │");
+        eprintln!("│  outbound connections to RFC-1918, loopback, link-local, and        │");
         eprintln!("│  cloud metadata ranges (e.g. 169.254.169.254).                      │");
         eprintln!("│                                                                     │");
         eprintln!("│  See docs/guide/security.md for recommended firewall rules.         │");

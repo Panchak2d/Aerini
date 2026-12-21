@@ -37,9 +37,9 @@ When a run is cancelled or times out, Aerini closes the connection that was runn
 
 On `aerini-server` in `api` mode, a token restricted to specific workflows gets `404` from `GET|DELETE /api/performance/reports/:run_id` for a run outside its grants, the same as for a run that doesn't exist. Every other restricted route answers `403`. This is deliberate, since the report is looked up by run id and a `403` would confirm the run exists, but scripts that branch on the status code need to handle both. See [Per-token workflow ACL](operations/server-api-reference.md#per-token-workflow-acl).
 
-## Postgres and MySQL can connect to a different address than the one Aerini checked
+## MySQL with `VERIFY_IDENTITY` can connect to a different address than the one Aerini checked
 
-Aerini checks that a database host is allowed before connecting, and the database driver (sqlx 0.8) then looks the name up again to connect. For every TLS mode except `verify-full` (Postgres) and `VERIFY_IDENTITY` (MySQL), Aerini now dials the address it checked, so a rebinding DNS server cannot change it; the cost is that no TLS server name is sent, so a provider that routes by server name needs `verify-full` or `VERIFY_IDENTITY`. With those two modes the driver has to keep the host name for the certificate check, and sqlx 0.8 and 0.9 have no separate dial address, so a rebound address still fails the handshake but the connection attempt itself reaches it. Use a firewall on the machine running Aerini to block the addresses you don't want it to reach. See [Security](guide/security.md).
+Aerini checks that a database host is allowed before connecting. With `ssl-mode=VERIFY_IDENTITY` the MySQL driver (sqlx 0.9) has to keep the host name for the certificate check and has no separate dial address, so it looks the name up again to connect: a rebound address still fails the handshake, but the connection attempt itself reaches it. Use a firewall on the machine running Aerini to block the addresses you don't want it to reach. Postgres, and MySQL in every other TLS mode, dial the address Aerini checked; for MySQL that means no TLS server name is sent, so a provider that routes by server name needs `VERIFY_IDENTITY`. See [Security](guide/security.md#ssrf-protection).
 
 ## A saved credential is not tied to where it is sent
 
