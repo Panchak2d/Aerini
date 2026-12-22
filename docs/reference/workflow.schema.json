@@ -368,7 +368,7 @@
     },
     "max_concurrent_nodes": {
       "default": null,
-      "description": "Maximum concurrent node tasks when `parallel_execution` is true.\n`None` = use executor default (8). Reduce if hitting external rate limits.",
+      "description": "Maximum concurrent node tasks when `parallel_execution` is true.\nThe engine does not read this field: a host passes it to the executor,\nwhich clamps it to the semaphore's valid range. `None` = executor\ndefault (8). Reduce if hitting external rate limits.",
       "format": "uint",
       "minimum": 0,
       "type": [
