@@ -678,14 +678,13 @@ fn check_ssrf_ip_impl(ip: std::net::IpAddr, allow_local: bool) -> Result<(), Str
 /// is the address that is dialled. Redis, SMTP and custom S3 endpoints get the
 /// same filter through their own connection hooks (`resolve_validated_addrs`).
 /// Plugin `wasi:http` requests are pinned the same way (`plugin_http`).
-/// Postgres and MySQL connections (sqlx 0.8 has no resolver hook and no
-/// separate dial address) are pinned by passing the validated IP as the host
-/// whenever the TLS mode does not check the host name (see
-/// [`resolve_db_host_validated`] and `database::pool::check_sqlx_target`). A
-/// hostname with a verifying mode (`verify-full`, `VERIFY_IDENTITY`) must stay
-/// a name for certificate checking, so it is not pinned: a rebound host fails
-/// the handshake, but the TCP connect itself still reaches the rebound address,
-/// and a host-level egress firewall is the only control for that.
+/// Postgres connections are given the validated address as sqlx's `hostaddr`,
+/// which is dialled while the host name is still used for TLS. MySQL has no
+/// such setting in sqlx 0.9, so the validated IP is passed as the host, except
+/// under `VERIFY_IDENTITY`, where the name must stay for the certificate check
+/// and is not pinned: a rebound host fails the handshake, but the TCP connect
+/// itself still reaches the rebound address, and a host-level egress firewall
+/// is the only control for that (see `database::pool::check_sqlx_target`).
 pub async fn check_host_ssrf(host: url::Host<&str>, port: u16, policy: SsrfPolicy) -> Result<(), String> {
     check_host_ssrf_impl(host, port, policy.allow_local()).await
 }

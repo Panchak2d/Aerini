@@ -1,4 +1,9 @@
 //! Per-workflow / per-node live memory attribution.
+//!
+//! Every run and every node execution registers an allocation group. The
+//! global tracker credits each allocation and free to its group's live-byte
+//! counter, and [`snapshot`] reads those counters. Tracking is enabled only
+//! while at least one group is alive, so an idle process pays nothing.
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -23,9 +28,7 @@ pub enum GroupKind {
     Node,
 }
 
-/// Static description of one registered group. Set once at registration and
-/// never mutated afterward — only the associated [`GroupEntry::live_bytes`]
-/// counter changes as the group runs.
+/// Static description of one registered group, set once at registration.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct GroupMeta {
     pub kind: GroupKind,
@@ -35,10 +38,7 @@ pub struct GroupMeta {
     pub node_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_type_id: Option<String>,
-    /// Milliseconds since the Unix epoch. Plain `u64` rather than
-    /// `chrono::DateTime` — this module has no other dependency on the rest
-    /// of the crate beyond `serde`/`dashmap`/`once_cell`/`tracking-allocator`,
-    /// kept that way deliberately since nothing else needs it to.
+    /// Milliseconds since the Unix epoch.
     pub started_at_ms: u64,
 }
 
@@ -67,41 +67,26 @@ impl GroupMeta {
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        // A pre-1970 system clock is not a case worth failing a diagnostics
-        // feature over — 0 just means "unknown start time" to the reader.
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
 struct GroupEntry {
     meta: GroupMeta,
-    /// Signed so a (should-never-happen, but not `unsafe` to allow for)
-    /// dealloc-without-matching-alloc underflow saturates to a negative
-    /// number instead of wrapping a `u64` to near-`u64::MAX`. Clamped to 0
-    /// at the reporting boundary (`snapshot()`), not here — keeping the raw
-    /// value signed internally makes such a bug visible in a debugger/log
-    /// rather than silently clamped away at the point it would occur.
+    /// Signed so an unmatched free shows up as a negative number instead of
+    /// wrapping; [`snapshot`] clamps it to 0 for readers.
     live_bytes: AtomicI64,
 }
 
 // ── Live registry ───────────────────────────────────────────────────────────
 
-/// Every currently-active tracked group, keyed by the id `tracking-allocator`
-/// assigned it at registration. An entry exists from the moment a
-/// [`TrackedGroup`] is constructed until it drops.
+/// Every live group, keyed by the id `tracking-allocator` assigned it.
 static GROUPS: Lazy<DashMap<AllocationGroupId, GroupEntry>> = Lazy::new(DashMap::new);
 
-/// Reference count of live [`TrackedGroup`]s, gating
-/// `AllocationRegistry::enable_tracking`/`disable_tracking`. A plain
-/// `Mutex<i64>` rather than an atomic counter: the increment-then-maybe-toggle
-/// (and decrement-then-maybe-toggle) must happen as one atomic unit to avoid
-/// a race where two concurrent 0→1 transitions could both decide "I'm not
-/// first, someone else will enable tracking" and neither does, or a 1→0/0→1
-/// pair could reorder into a "disable-after-enable" that leaves tracking off
-/// while a group is still alive. This lock is held only around the
-/// increment/decrement + the (idempotent, cheap) enable/disable call — it is
-/// touched once per run and once per node execution, never per-allocation,
-/// so lock contention here is not a hot-path concern.
+/// Count of live [`TrackedGroup`]s, gating `enable_tracking`/`disable_tracking`.
+/// A mutex rather than an atomic so the count change and the toggle happen as
+/// one step: otherwise a 1→0 and a 0→1 racing could leave tracking off while a
+/// group is alive. Touched once per run and per node, never per allocation.
 static TRACKING_GATE: Mutex<i64> = Mutex::new(0);
 
 fn acquire_tracking() {
@@ -125,6 +110,12 @@ fn release_tracking() {
 
 struct Tracker;
 
+// The hooks run inside the allocator, including for allocations `GROUPS`
+// itself makes while a thread holds one of its shard locks (a growing insert,
+// a remove, a `snapshot` iteration). A blocking lookup there would wait on a
+// lock the same thread already holds, so both hooks use `try_get` and skip an
+// allocation whose shard is locked. The skipped bytes leave that group's
+// counter slightly off; `snapshot` clamps it at 0.
 impl AllocationTracker for Tracker {
     fn allocated(
         &self,
@@ -136,7 +127,7 @@ impl AllocationTracker for Tracker {
         if group_id == AllocationGroupId::ROOT {
             return;
         }
-        if let Some(entry) = GROUPS.get(&group_id) {
+        if let Some(entry) = GROUPS.try_get(&group_id).try_unwrap() {
             entry.live_bytes.fetch_add(wrapped_size as i64, Ordering::Relaxed);
         }
     }
@@ -149,58 +140,38 @@ impl AllocationTracker for Tracker {
         source_group_id: AllocationGroupId,
         _current_group_id: AllocationGroupId,
     ) {
-        // Credited to `source_group_id` (the group that *allocated* this
-        // block), not `current_group_id` (whatever group happens to be
-        // active at free time) — per tracking-allocator's own
-        // `AllocationTracker::deallocated` docs: "source_group_id
-        // contains the group ID where the given allocation originated from".
-        // This is what makes live-byte accounting correct across a group
-        // boundary (e.g. a `Vec` a node allocates, that outlives the node's
-        // own group and is freed later while some other group is active).
+        // Debited to the group that allocated the block, not the group active
+        // at free time, so a `Vec` that outlives its node is still accounted
+        // to the node that created it.
         if source_group_id == AllocationGroupId::ROOT {
             return;
         }
-        if let Some(entry) = GROUPS.get(&source_group_id) {
+        if let Some(entry) = GROUPS.try_get(&source_group_id).try_unwrap() {
             entry.live_bytes.fetch_sub(wrapped_size as i64, Ordering::Relaxed);
         }
     }
 }
 
-/// Installs the global tracker. Call exactly once, at process startup,
-/// before any workflow can possibly run — see `src-tauri/src/lib.rs`'s
-/// `.setup()` and `aerini-server/src/main.rs`'s `main()`. A second call
-/// anywhere in the process (should not happen — both call sites are
-/// single-shot startup code) is swallowed rather than panicking, since by
-/// the time a second call could occur the tracker is already correctly
-/// installed and there is nothing left to do.
+/// Installs the global tracker. Call once at process startup, before any
+/// workflow runs. A second call is ignored.
 pub fn install() {
     let _ = AllocationRegistry::set_global_tracker(Tracker);
 }
 
 // ── RAII group handle ───────────────────────────────────────────────────────
 
-/// Owns one registered allocation group. Constructing one registers it in
-/// [`GROUPS`] and bumps [`TRACKING_GATE`]; dropping it removes the entry and
-/// releases the gate. Not `Clone` — a group is entered by exactly one
-/// [`TrackedFuture`] at a time (though that future may itself retry, in
-/// which case the *caller* constructs a fresh `TrackedGroup` per attempt —
-/// see `executor/mod.rs::execute_with_retry`, which clones the cheap
-/// [`GroupMeta`] per retry rather than reusing one `TrackedGroup`, so that
-/// each retry attempt is reported as its own group rather than merging
-/// bytes across attempts).
+/// Owns one registered allocation group: registering inserts it into
+/// [`GROUPS`] and bumps [`TRACKING_GATE`]; dropping reverses both. Not
+/// `Clone`. A retry makes a fresh group per attempt (from a cloned
+/// [`GroupMeta`]) so attempts are reported separately.
 pub struct TrackedGroup {
     id: AllocationGroupId,
     token: AllocationGroupToken,
 }
 
 impl TrackedGroup {
-    /// Registers a new group. Returns `None` only in the documented failure
-    /// mode of `AllocationGroupToken::register()` — the process-wide
-    /// allocation-group id space (2^64 on a 64-bit target) has been
-    /// exhausted. Astronomically unlikely in any real process lifetime;
-    /// handled by simply not tracking that one call rather than treating a
-    /// diagnostics feature's exhaustion as a reason to fail an actual
-    /// workflow run.
+    /// `None` only when the allocation-group id space is exhausted. The caller
+    /// then runs untracked rather than failing a run over a diagnostic.
     fn register(meta: GroupMeta) -> Option<Self> {
         let token = AllocationGroupToken::register()?;
         let id = token.id();
@@ -219,58 +190,32 @@ impl Drop for TrackedGroup {
 
 // ── Future wrapper ──────────────────────────────────────────────────────────
 
-/// Wraps a future so that, on every `poll()`, `group`'s token is entered for
-/// the duration of that one synchronous `poll()` call and released again
-/// before it returns — safe under tokio's work-stealing scheduler regardless
-/// of which worker thread executes any given `poll()` call. See the module
-/// doc comment for the full reasoning.
+/// Enters the group's token for the duration of each `poll()` and leaves it
+/// before returning, which stays correct when tokio moves the future between
+/// worker threads.
 ///
-/// `inner` is boxed rather than held as a bare, structurally-pinned type
-/// parameter: every real call site wraps an already-boxed
-/// `async_trait`-generated future (`Node::execute`) or a borrowed `async fn`
-/// future tied to `&self`/local data, neither of which is `'static`, and
-/// boxing sidesteps needing `unsafe` pin-projection to soundly poll a
-/// non-`Unpin` inner future from behind `&mut self`. The extra heap
-/// allocation this adds happens once per node execution / once per run, not
-/// per-`poll()` and not per-allocation — negligible next to the work being
-/// wrapped (an HTTP call, a DB query, a full workflow run).
+/// `inner` is boxed because the wrapped futures borrow local data and are not
+/// `'static`; boxing keeps the struct `Unpin`, so `poll` needs no `unsafe`
+/// pin projection. The one allocation happens per run or node execution.
 pub struct TrackedFuture<'a, T> {
     group: TrackedGroup,
     inner: Pin<Box<dyn Future<Output = T> + Send + 'a>>,
 }
 
-// `inner` is a `Pin<Box<_>>`, which is `Unpin` regardless of whether the
-// boxed future itself is `Unpin` (moving the box pointer is fine; only the
-// heap-allocated contents it points to must not move, and `Box` already
-// guarantees that independent of pinning). `group` is a plain, movable
-// struct. So every field is `Unpin` and this type can be too — no manual
-// `unsafe impl` needed, `#[derive]` isn't applicable here (this impl block
-// exists implicitly), stated explicitly in this comment only because it's
-// what makes `poll()` below able to use `Pin::get_mut` safely.
-
 impl<'a, T> Future for TrackedFuture<'a, T> {
     type Output = T;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        // Deliberately two *direct, disjoint field* accesses on `this`
-        // (`this.group.token` and `this.inner`), not routed through a
-        // `&mut self`-taking helper method — the borrow checker treats
-        // direct field projections as independently borrowable, but a
-        // helper method taking `&mut self` would borrow the whole struct
-        // and conflict with the second field access below. See the
-        // module doc comment; this is the one place that distinction
-        // actually matters in this file.
+        // Two disjoint field borrows; a `&mut self` helper would borrow the
+        // whole struct and conflict.
         let this = self.get_mut();
         let _guard = this.group.token.enter();
         this.inner.as_mut().poll(cx)
     }
 }
 
-/// Runs `inner` under a freshly-registered group described by `meta`. If
-/// group registration fails (see [`TrackedGroup::register`]'s doc comment —
-/// practically unreachable), `inner` still runs, just without memory
-/// attribution for this one call: a diagnostics feature failing open rather
-/// than failing the workflow run it is only supposed to be observing.
+/// Runs `inner` under a freshly registered group described by `meta`. If
+/// registration fails, `inner` still runs, just without attribution.
 pub async fn run_tracked<'a, F>(meta: GroupMeta, inner: F) -> F::Output
 where
     F: Future + Send + 'a,
@@ -287,21 +232,17 @@ where
 
 // ── Query surface ───────────────────────────────────────────────────────────
 
-/// One run's worth of live memory data, with its node executions nested
-/// underneath. Returned by [`snapshot`]; serialized directly as the
-/// `get_memory_breakdown` Tauri command's response and as the periodic
-/// `memory-breakdown` event payload (both in `src-tauri`).
+/// One workflow's live memory data, with its node executions nested
+/// underneath. Returned by [`snapshot`]; serialized as the
+/// `get_memory_breakdown` command response and the periodic
+/// `memory-breakdown` event payload.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RunBreakdown {
     pub workflow_id: String,
     pub started_at_ms: u64,
-    /// Bytes attributed directly to the run's own group — i.e. executor
-    /// bookkeeping *outside* any node execution (topo-order iteration,
-    /// input-building, logging). Does **not** include node bytes; sum
-    /// `nodes[*].live_bytes` separately if a single "whole run" total is
-    /// wanted. This split, not a pre-summed total, is the intended shape:
-    /// it is what lets a UI show "N bytes in executor overhead" apart from
-    /// "N bytes in the HTTP node," which a single merged number would hide.
+    /// Bytes held by the run's own group: executor bookkeeping outside any
+    /// node execution. Excludes node bytes; sum `nodes[*].live_bytes` for a
+    /// whole-run total.
     pub live_bytes: i64,
     pub nodes: Vec<NodeBreakdown>,
 }
@@ -314,75 +255,69 @@ pub struct NodeBreakdown {
     pub live_bytes: i64,
 }
 
-/// A snapshot of every workflow run currently in flight on this process,
-/// each with its currently-executing node(s) nested underneath. Cheap to
-/// call repeatedly — a `DashMap` iteration plus a handful of small Vec
-/// pushes, no locks held for longer than one shard at a time.
+/// Every workflow currently running in this process, each with its executing
+/// nodes nested underneath, ordered by start time.
 ///
-/// Precision note: a node's own group only
-/// covers `Node::execute()`'s own call. Data a node hands off to the next
-/// node (e.g. a large HTTP response body copied into `node_outputs`) is
-/// attributed to whichever group is active at the moment that copy
-/// allocation happens, which may already be a *different* node's group or
-/// the run's own group by the time it's read back out — inherent to
-/// dataflow, not a bug. Treat `live_bytes` as "memory this specific call is
-/// responsible for holding onto right now," not as a strict leak-free
-/// causal attribution.
+/// Concurrent runs of one `workflow_id` are merged into a single entry (bytes
+/// summed, earliest start time, all nodes). A node group is attributed to its
+/// run by `workflow_id` alone, so the runs cannot be told apart.
+///
+/// A node's group covers only its own `Node::execute()` call; data handed to
+/// the next node is attributed to whichever group is active when it is
+/// copied. Read `live_bytes` as "memory this call holds right now", not as
+/// strict causal attribution.
 pub fn snapshot() -> Vec<RunBreakdown> {
     let mut runs: std::collections::HashMap<String, RunBreakdown> = std::collections::HashMap::new();
-    // Keyed by workflow_id, so partitioning is correct by construction —
-    // no separate "which orphan belongs to which workflow_id" step needed.
-    let mut orphans: std::collections::HashMap<String, Vec<NodeBreakdown>> = std::collections::HashMap::new();
+    let mut nodes: Vec<(String, NodeBreakdown)> = Vec::new();
 
-    // First pass: seed one `RunBreakdown` per live Run group.
     for entry in GROUPS.iter() {
         let meta = &entry.value().meta;
-        if meta.kind == GroupKind::Run {
-            runs.insert(meta.workflow_id.clone(), RunBreakdown {
-                workflow_id: meta.workflow_id.clone(),
-                started_at_ms: meta.started_at_ms,
-                live_bytes: entry.value().live_bytes.load(Ordering::Relaxed).max(0),
-                nodes: Vec::new(),
-            });
+        let live_bytes = entry.value().live_bytes.load(Ordering::Relaxed).max(0);
+        match meta.kind {
+            GroupKind::Run => {
+                let run = runs.entry(meta.workflow_id.clone()).or_insert_with(|| RunBreakdown {
+                    workflow_id: meta.workflow_id.clone(),
+                    started_at_ms: meta.started_at_ms,
+                    live_bytes: 0,
+                    nodes: Vec::new(),
+                });
+                run.started_at_ms = run.started_at_ms.min(meta.started_at_ms);
+                run.live_bytes += live_bytes;
+            }
+            GroupKind::Node => nodes.push((
+                meta.workflow_id.clone(),
+                NodeBreakdown {
+                    node_id: meta.node_id.clone().unwrap_or_default(),
+                    node_type_id: meta.node_type_id.clone().unwrap_or_default(),
+                    started_at_ms: meta.started_at_ms,
+                    live_bytes,
+                },
+            )),
         }
     }
 
-    // Second pass: attach each live Node group to its run by `workflow_id`.
-    // A Node group can only ever be alive while its owning Run group is
-    // also alive (the executor always `.await`s a node's execution to
-    // completion before its Run group's own `run_inner` future can finish
-    // polling — see this module's doc comment), so "no matching run found"
-    // should be unreachable in practice; handled defensively rather than
-    // assumed, — an orphan is surfaced, not silently dropped.
-    for entry in GROUPS.iter() {
-        let meta = &entry.value().meta;
-        if meta.kind != GroupKind::Node {
-            continue;
-        }
-        let node = NodeBreakdown {
-            node_id: meta.node_id.clone().unwrap_or_default(),
-            node_type_id: meta.node_type_id.clone().unwrap_or_default(),
-            started_at_ms: meta.started_at_ms,
-            live_bytes: entry.value().live_bytes.load(Ordering::Relaxed).max(0),
-        };
-        match runs.get_mut(&meta.workflow_id) {
-            Some(run) => run.nodes.push(node),
-            None => orphans.entry(meta.workflow_id.clone()).or_default().push(node),
-        }
+    // A node group is normally outlived by its run group. A run can still end
+    // between two shard reads of the pass above, so a node whose run was not
+    // seen is shown under a zero-byte run instead of being dropped.
+    nodes.sort_by(|a, b| {
+        a.1.started_at_ms.cmp(&b.1.started_at_ms).then_with(|| a.1.node_id.cmp(&b.1.node_id))
+    });
+    for (workflow_id, node) in nodes {
+        runs.entry(workflow_id.clone())
+            .or_insert_with(|| RunBreakdown {
+                workflow_id,
+                started_at_ms: node.started_at_ms,
+                live_bytes: 0,
+                nodes: Vec::new(),
+            })
+            .nodes
+            .push(node);
     }
 
     let mut result: Vec<RunBreakdown> = runs.into_values().collect();
-
-    // Defensive fallback for the "should be unreachable" orphan case above:
-    // surface orphaned node entries under a synthetic zero-byte run per
-    // distinct `workflow_id` rather than silently discarding them, so a
-    // genuine bug here would show up as a visibly odd entry in the UI
-    // instead of vanishing without a trace.
-    for (workflow_id, nodes) in orphans {
-        let started_at_ms = nodes.iter().map(|n| n.started_at_ms).min().unwrap_or_else(now_ms);
-        result.push(RunBreakdown { workflow_id, started_at_ms, live_bytes: 0, nodes });
-    }
-
+    result.sort_by(|a, b| {
+        a.started_at_ms.cmp(&b.started_at_ms).then_with(|| a.workflow_id.cmp(&b.workflow_id))
+    });
     result
 }
 
@@ -431,12 +366,7 @@ mod tests {
 
     #[test]
     fn live_bytes_credited_to_allocating_group_not_currently_active_group_on_dealloc() {
-        // Exercises the Tracker's own allocated/deallocated logic directly,
-        // bypassing the real global allocator (this crate's #[test] binary
-        // does not install one — see the module note above). Confirms the
-        // bookkeeping rule the doc comment on `deallocated` claims: a
-        // dealloc's `source_group_id` (not whatever `current_group_id` is
-        // passed) is what gets debited.
+        // Calls the tracker directly: the test binary installs no global allocator.
         let _serial = TEST_SERIAL.blocking_lock();
         let group = TrackedGroup::register(GroupMeta::run("wf_dealloc".to_string()))
             .expect("registration should not fail");
@@ -449,9 +379,6 @@ mod tests {
 
         let other = TrackedGroup::register(GroupMeta::run("wf_other".to_string()))
             .expect("registration should not fail");
-        // Simulate freeing the first group's allocation while the *other*
-        // group happens to be "current" — source_group_id still points at
-        // the original allocator.
         tracker.deallocated(0x1000, 64, 64, group.id.clone(), other.id.clone());
         assert_eq!(
             GROUPS.get(&group.id).unwrap().live_bytes.load(Ordering::Relaxed),
@@ -466,25 +393,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_tracked_reports_output_and_cleans_up_on_completion() {
-        let _serial = TEST_SERIAL.lock().await;
-        let meta = GroupMeta::node("wf_rt".to_string(), "n1".to_string(), "code".to_string());
-        let out = run_tracked(meta, async { 1 + 1 }).await;
-        assert_eq!(out, 2);
-        assert!(
-            snapshot().iter().flat_map(|r| r.nodes.iter()).all(|n| n.node_id != "n1_should_not_exist"),
-            "sanity check on snapshot() shape, not a real assertion about n1 (see next test)"
-        );
-    }
-
-    #[tokio::test]
     async fn run_tracked_group_is_gone_once_the_wrapped_future_completes() {
         let _serial = TEST_SERIAL.lock().await;
         let meta = GroupMeta::node("wf_rt2".to_string(), "n_gone".to_string(), "code".to_string());
-        run_tracked(meta, async {}).await;
+        assert_eq!(run_tracked(meta, async { 1 + 1 }).await, 2);
         assert!(
             snapshot().iter().flat_map(|r| r.nodes.iter()).all(|n| n.node_id != "n_gone"),
             "TrackedGroup must be dropped (and removed from GROUPS) once run_tracked's future resolves"
         );
+    }
+
+    #[test]
+    fn tracker_skips_an_allocation_whose_shard_is_locked_instead_of_blocking() {
+        let _serial = TEST_SERIAL.blocking_lock();
+        let group = TrackedGroup::register(GroupMeta::run("wf_locked".to_string()))
+            .expect("registration should not fail");
+        let id = group.id.clone();
+
+        let held = GROUPS.get_mut(&id).expect("group is registered");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker_id = id.clone();
+        let worker = std::thread::spawn(move || {
+            Tracker.allocated(0x1000, 8, 8, worker_id.clone());
+            Tracker.deallocated(0x1000, 8, 8, worker_id.clone(), worker_id);
+            done_tx.send(()).unwrap();
+        });
+        let finished = done_rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+        drop(held);
+        worker.join().unwrap();
+
+        assert!(finished, "tracker hooks must not wait on a locked shard");
+        assert_eq!(GROUPS.get(&id).unwrap().live_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn snapshot_merges_concurrent_runs_of_one_workflow_into_one_entry() {
+        let _serial = TEST_SERIAL.blocking_lock();
+        let first = TrackedGroup::register(GroupMeta::run("wf_merge".to_string())).unwrap();
+        let second = TrackedGroup::register(GroupMeta::run("wf_merge".to_string())).unwrap();
+        let node = TrackedGroup::register(GroupMeta::node(
+            "wf_merge".to_string(), "n1".to_string(), "http".to_string(),
+        )).unwrap();
+        Tracker.allocated(0x1000, 10, 10, first.id.clone());
+        Tracker.allocated(0x2000, 20, 20, second.id.clone());
+
+        let snap = snapshot();
+        let runs: Vec<_> = snap.iter().filter(|r| r.workflow_id == "wf_merge").collect();
+        assert_eq!(runs.len(), 1, "one entry per workflow id");
+        assert_eq!(runs[0].live_bytes, 30);
+        assert_eq!(runs[0].nodes.len(), 1);
+        drop((node, second, first));
+    }
+
+    #[test]
+    fn snapshot_lists_runs_in_start_order() {
+        let _serial = TEST_SERIAL.blocking_lock();
+        let mut early = GroupMeta::run("wf_order_b".to_string());
+        early.started_at_ms = 1;
+        let mut late = GroupMeta::run("wf_order_a".to_string());
+        late.started_at_ms = 2;
+        let _late = TrackedGroup::register(late).unwrap();
+        let _early = TrackedGroup::register(early).unwrap();
+
+        let ids: Vec<String> = snapshot()
+            .into_iter()
+            .map(|r| r.workflow_id)
+            .filter(|id| id.starts_with("wf_order_"))
+            .collect();
+        assert_eq!(ids, ["wf_order_b", "wf_order_a"]);
     }
 }

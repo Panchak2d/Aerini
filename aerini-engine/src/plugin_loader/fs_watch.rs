@@ -1,10 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use notify::{Event as NotifyEvent, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
+use notify::{Config, Event as NotifyEvent, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use notify::event::{ModifyKind, RenameMode};
 use serde_json::Value;
 
@@ -22,6 +22,8 @@ pub(super) struct PluginFsWatchHandle {
 
 /// Which paths a plugin may watch: anywhere, only inside the server's file
 /// sandbox directory, or nowhere when that directory is configured but unusable.
+/// `Unrestricted` is the desktop default: every plugin may watch any absolute
+/// path and learns names, sizes and times there, never file contents.
 #[derive(Clone)]
 pub(super) enum FsWatchScope {
     Unrestricted,
@@ -45,21 +47,37 @@ impl FsWatchScope {
         }
     }
 
-    fn permits(&self, path: &str) -> bool {
-        match self {
+    /// Resolves `path` once and checks the result against the scope, so the
+    /// path that was checked is the path that gets watched. Under a sandbox
+    /// every failure reads as `permission-denied`: a missing path outside the
+    /// root must not be told apart from one that exists.
+    fn resolve(&self, path: &Path) -> Result<PathBuf, wit_fs_watch::WatchError> {
+        use wit_fs_watch::WatchError;
+        let resolved = std::fs::canonicalize(path).map_err(|e| match (self, e.kind()) {
+            (Self::Unrestricted, std::io::ErrorKind::NotFound) => WatchError::PathNotFound,
+            (Self::Unrestricted, std::io::ErrorKind::PermissionDenied) | (Self::Within(_) | Self::Denied, _) => {
+                WatchError::PermissionDenied
+            }
+            (Self::Unrestricted, _) => WatchError::Unavailable,
+        })?;
+        let permitted = match self {
             Self::Unrestricted => true,
+            Self::Within(root) => resolved.starts_with(root),
             Self::Denied => false,
-            Self::Within(root) => std::fs::canonicalize(path).is_ok_and(|resolved| resolved.starts_with(root)),
-        }
+        };
+        if permitted { Ok(resolved) } else { Err(WatchError::PermissionDenied) }
+    }
+
+    /// A symlink inside the sandbox root can lead outside it, so a recursive
+    /// watch there must not descend through links.
+    fn follows_symlinks(&self) -> bool {
+        matches!(self, Self::Unrestricted)
     }
 }
 
 impl PluginFsWatchHandle {
     pub(super) fn poll(&self, target: &wit_fs_watch::WatchTarget) -> Result<wit_fs_watch::PollResult, wit_fs_watch::WatchError> {
-        if !self.scope.permits(&target.path) {
-            return Err(wit_fs_watch::WatchError::PermissionDenied);
-        }
-        self.registry.poll(&self.plugin_type_id, target)
+        self.registry.poll(&self.plugin_type_id, &self.scope, target)
     }
 }
 
@@ -160,19 +178,71 @@ struct TargetBuffer {
     events_wanted: std::collections::HashSet<String>,
 }
 
+impl TargetBuffer {
+    fn new(events_wanted: std::collections::HashSet<String>) -> Self {
+        Self {
+            events: VecDeque::new(),
+            overflowed: false,
+            pending_rename_from: None,
+            last_pushed: None,
+            events_wanted,
+        }
+    }
+}
+
+/// Starts the real `notify` watcher for one target. Runs without any registry
+/// lock held: a recursive watch walks the whole tree before it returns.
+fn start_watch(
+    path: &Path,
+    recursive: bool,
+    events: &[String],
+    follow_symlinks: bool,
+) -> Result<WatchState, wit_fs_watch::WatchError> {
+    let buffer = Arc::new(Mutex::new(TargetBuffer::new(events.iter().cloned().collect())));
+    let callback_buffer = buffer.clone();
+
+    let mut watcher = RecommendedWatcher::new(
+        move |res: notify::Result<NotifyEvent>| {
+            if let Ok(event) = res {
+                handle_raw_event(&callback_buffer, event);
+            }
+            // A raw `Err` here is a watcher-level failure (backend I/O
+            // error, not an OS event-queue overflow -- `notify` reports
+            // overflow as `Ok(Event)` with `need_rescan()` true, handled
+            // in `handle_raw_event` instead) rather than an event to
+            // report through `fs-event`'s own vocabulary — nothing in
+            // `interface fs-watch` represents it, and the watcher keeps
+            // running afterward regardless, so it is silently dropped
+            // rather than surfaced as a phantom event.
+        },
+        Config::default().with_follow_symlinks(follow_symlinks),
+    )
+    .map_err(|_| wit_fs_watch::WatchError::Unavailable)?;
+
+    let mode = if recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
+    watcher.watch(path, mode).map_err(|_| wit_fs_watch::WatchError::Unavailable)?;
+
+    Ok(WatchState { _watcher: watcher, buffer, last_polled: Instant::now() })
+}
+
+fn plugin_at_quota(targets: &HashMap<WatchKey, WatchState>, plugin_type_id: &str) -> bool {
+    targets.keys().filter(|k| k.plugin_type_id == plugin_type_id).count() >= FS_WATCH_MAX_TARGETS_PER_PLUGIN
+}
+
 impl FsWatchRegistry {
     pub(super) fn new() -> Self {
         Self { targets: Mutex::new(HashMap::new()) }
     }
 
     /// See `interface fs-watch`'s own doc comment on `poll` for the
-    /// contract. Validates `target`, canonicalizes its path, starts a real
-    /// `notify` watcher on first use for this exact target (subject to
-    /// `FS_WATCH_MAX_TARGETS_PER_PLUGIN`), and returns/drains whatever this
-    /// target's buffer has accumulated since the last call.
+    /// contract. Validates `target`, resolves its path once against `scope`,
+    /// starts a real `notify` watcher on first use for this exact target
+    /// (subject to `FS_WATCH_MAX_TARGETS_PER_PLUGIN`), and returns/drains
+    /// whatever this target's buffer has accumulated since the last call.
     pub(super) fn poll(
         &self,
         plugin_type_id: &str,
+        scope: &FsWatchScope,
         target: &wit_fs_watch::WatchTarget,
     ) -> Result<wit_fs_watch::PollResult, wit_fs_watch::WatchError> {
         let mut events = target.events.clone();
@@ -188,11 +258,7 @@ impl FsWatchRegistry {
         if !raw_path.is_absolute() {
             return Err(wit_fs_watch::WatchError::InvalidConfig);
         }
-        let canonical = std::fs::canonicalize(raw_path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => wit_fs_watch::WatchError::PathNotFound,
-            std::io::ErrorKind::PermissionDenied => wit_fs_watch::WatchError::PermissionDenied,
-            _ => wit_fs_watch::WatchError::Unavailable,
-        })?;
+        let canonical = scope.resolve(raw_path)?;
 
         let key = WatchKey {
             plugin_type_id: plugin_type_id.to_string(),
@@ -206,58 +272,55 @@ impl FsWatchRegistry {
         // long-idle target from counting against this plugin's own quota.
         self.reap_idle();
 
-        let mut targets = self.targets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        if !targets.contains_key(&key) {
-            let active_for_plugin =
-                targets.keys().filter(|k| k.plugin_type_id == plugin_type_id).count();
-            if active_for_plugin >= FS_WATCH_MAX_TARGETS_PER_PLUGIN {
-                return Err(wit_fs_watch::WatchError::QuotaExceeded);
+        let buffer = match self.live_buffer(&key)? {
+            Some(buffer) => buffer,
+            None => {
+                let state = start_watch(&canonical, target.recursive, &events, scope.follows_symlinks())?;
+                self.adopt(key, state)?
             }
-
-            let buffer = Arc::new(Mutex::new(TargetBuffer {
-                events: VecDeque::new(),
-                overflowed: false,
-                pending_rename_from: None,
-                last_pushed: None,
-                events_wanted: events.iter().cloned().collect(),
-            }));
-            let callback_buffer = buffer.clone();
-
-            let mut watcher = notify::recommended_watcher(move |res: notify::Result<NotifyEvent>| {
-                if let Ok(event) = res {
-                    handle_raw_event(&callback_buffer, event);
-                }
-                // A raw `Err` here is a watcher-level failure (backend I/O
-                // error, not an OS event-queue overflow -- `notify` reports
-                // overflow as `Ok(Event)` with `need_rescan()` true, handled
-                // in `handle_raw_event` instead) rather than an event to
-                // report through `fs-event`'s own vocabulary — nothing in
-                // `interface fs-watch` represents it, and the watcher keeps
-                // running afterward regardless, so it is silently dropped
-                // rather than surfaced as a phantom event.
-            })
-            .map_err(|_| wit_fs_watch::WatchError::Unavailable)?;
-
-            let mode = if target.recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
-            watcher.watch(&canonical, mode).map_err(|_| wit_fs_watch::WatchError::Unavailable)?;
-
-            targets.insert(key.clone(), WatchState { _watcher: watcher, buffer, last_polled: Instant::now() });
-        }
-
-        let state = targets.get_mut(&key).expect("just inserted above, or already present");
-        state.last_polled = Instant::now();
-        let buffer = state.buffer.clone();
-        // Dropped before locking `buffer` below: nothing else needs
-        // `targets` held while draining one target's own, separately
-        // locked buffer.
-        drop(targets);
+        };
 
         let mut buf = buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let drained: Vec<wit_fs_watch::FsEvent> = buf.events.drain(..).collect();
         let overflowed = buf.overflowed;
         buf.overflowed = false;
         Ok(wit_fs_watch::PollResult { events: drained, overflowed })
+    }
+
+    /// The buffer of `key`'s running watch, marked as just polled. `None` when
+    /// there is no such watch and the plugin has room for one more.
+    fn live_buffer(&self, key: &WatchKey) -> Result<Option<Arc<Mutex<TargetBuffer>>>, wit_fs_watch::WatchError> {
+        let mut targets = self.lock_targets();
+        if let Some(state) = targets.get_mut(key) {
+            state.last_polled = Instant::now();
+            return Ok(Some(state.buffer.clone()));
+        }
+        if plugin_at_quota(&targets, &key.plugin_type_id) {
+            return Err(wit_fs_watch::WatchError::QuotaExceeded);
+        }
+        Ok(None)
+    }
+
+    /// Registers a watch that was started with no lock held. Another poll may
+    /// have registered `key`, or filled the plugin's quota, in the meantime:
+    /// then this watch is dropped, after the registry lock is released, and the
+    /// registered buffer is used or the quota error returned.
+    fn adopt(&self, key: WatchKey, state: WatchState) -> Result<Arc<Mutex<TargetBuffer>>, wit_fs_watch::WatchError> {
+        let mut targets = self.lock_targets();
+        if let Some(existing) = targets.get_mut(&key) {
+            existing.last_polled = Instant::now();
+            return Ok(existing.buffer.clone());
+        }
+        if plugin_at_quota(&targets, &key.plugin_type_id) {
+            return Err(wit_fs_watch::WatchError::QuotaExceeded);
+        }
+        let buffer = state.buffer.clone();
+        targets.insert(key, state);
+        Ok(buffer)
+    }
+
+    fn lock_targets(&self) -> MutexGuard<'_, HashMap<WatchKey, WatchState>> {
+        self.targets.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// See `interface fs-watch`'s own doc comment on `unwatch`. A path that
@@ -276,14 +339,11 @@ impl FsWatchRegistry {
             recursive: target.recursive,
             events,
         };
-        self.targets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+        self.lock_targets().remove(&key);
     }
 
     fn reap_idle(&self) {
-        self.targets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|_, state| state.last_polled.elapsed() < FS_WATCH_IDLE_TIMEOUT);
+        self.lock_targets().retain(|_, state| state.last_polled.elapsed() < FS_WATCH_IDLE_TIMEOUT);
     }
 }
 
@@ -468,22 +528,35 @@ mod fs_watch_registry_tests {
     }
 
     /// Normal and edge case: a sandbox scope permits paths inside its root and
-    /// refuses siblings, `..` escapes and (when the root is unusable) everything.
+    /// refuses siblings, `..` escapes and (when the root is unusable) everything,
+    /// and answers `permission-denied` for a missing path so it never tells a
+    /// missing path from an existing one outside the root.
     #[test]
     fn watch_scope_confines_paths_to_the_sandbox_root() {
         let root = tempfile::tempdir().expect("tempdir create failed");
         let outside = tempfile::tempdir().expect("tempdir create failed");
         let inside_path = root.path().join("watched");
         std::fs::create_dir(&inside_path).expect("mkdir failed");
+        let registry = FsWatchRegistry::new();
+        let poll = |scope: &FsWatchScope, path: &Path| registry.poll("scope.plugin", scope, &target(path, &["created"]));
+        let denied = |r: Result<wit_fs_watch::PollResult, wit_fs_watch::WatchError>| {
+            matches!(r, Err(wit_fs_watch::WatchError::PermissionDenied))
+        };
 
-        let scope = FsWatchScope::from_root(Some(root.path()));
-        assert!(scope.permits(&inside_path.to_string_lossy()));
-        assert!(!scope.permits(&outside.path().to_string_lossy()));
-        let escape = inside_path.join("..").join("..");
-        assert!(!scope.permits(&escape.to_string_lossy()));
+        let sandbox = FsWatchScope::from_root(Some(root.path()));
+        assert!(poll(&sandbox, &inside_path).is_ok());
+        assert!(denied(poll(&sandbox, outside.path())));
+        assert!(denied(poll(&sandbox, &inside_path.join("..").join(".."))));
+        assert!(denied(poll(&sandbox, &outside.path().join("missing"))));
+        assert!(denied(poll(&sandbox, &root.path().join("missing"))));
 
-        assert!(FsWatchScope::from_root(None).permits(&outside.path().to_string_lossy()));
-        assert!(!FsWatchScope::from_root(Some(Path::new("/nonexistent/sandbox"))).permits(&inside_path.to_string_lossy()));
+        assert!(poll(&FsWatchScope::Unrestricted, outside.path()).is_ok());
+        assert!(matches!(
+            poll(&FsWatchScope::Unrestricted, &outside.path().join("missing")),
+            Err(wit_fs_watch::WatchError::PathNotFound)
+        ));
+        let unusable = FsWatchScope::from_root(Some(Path::new("/nonexistent/sandbox")));
+        assert!(denied(poll(&unusable, &inside_path)));
     }
 
     /// Normal case: creating a file inside a watched directory produces one
@@ -495,14 +568,14 @@ mod fs_watch_registry_tests {
         let registry = FsWatchRegistry::new();
         let t = target(dir.path(), &["created"]);
 
-        registry.poll("test.plugin", &t).expect("first poll (watch start) failed");
+        registry.poll("test.plugin", &FsWatchScope::Unrestricted, &t).expect("first poll (watch start) failed");
         std::fs::write(dir.path().join("note.txt"), b"hi").expect("write failed");
         // notify's OS callback is asynchronous; give it a moment to fire
         // before polling again. Generous relative to FS_WATCH_COALESCE_WINDOW
         // so this isn't racing the coalescing logic under test elsewhere.
         std::thread::sleep(Duration::from_millis(800));
 
-        let result = registry.poll("test.plugin", &t).expect("second poll failed");
+        let result = registry.poll("test.plugin", &FsWatchScope::Unrestricted, &t).expect("second poll failed");
         assert!(!result.overflowed);
         assert_eq!(result.events.len(), 1, "expected exactly one coalesced created event");
         assert_eq!(result.events[0].event_type, "created");
@@ -518,7 +591,7 @@ mod fs_watch_registry_tests {
         let registry = FsWatchRegistry::new();
         let t = target(dir.path(), &[]);
 
-        assert!(matches!(registry.poll("test.plugin", &t), Err(wit_fs_watch::WatchError::InvalidConfig)));
+        assert!(matches!(registry.poll("test.plugin", &FsWatchScope::Unrestricted, &t), Err(wit_fs_watch::WatchError::InvalidConfig)));
     }
 
     /// Edge case: a relative path is rejected outright — the host has no
@@ -532,7 +605,7 @@ mod fs_watch_registry_tests {
             events: vec!["created".to_string()],
         };
 
-        assert!(matches!(registry.poll("test.plugin", &t), Err(wit_fs_watch::WatchError::InvalidConfig)));
+        assert!(matches!(registry.poll("test.plugin", &FsWatchScope::Unrestricted, &t), Err(wit_fs_watch::WatchError::InvalidConfig)));
     }
 
     /// Edge case: a path that doesn't exist yields `path-not-found`, not a
@@ -543,7 +616,7 @@ mod fs_watch_registry_tests {
         let missing = std::env::temp_dir().join("aerini-fs-watch-test-does-not-exist");
         let t = target(&missing, &["created"]);
 
-        assert!(matches!(registry.poll("test.plugin", &t), Err(wit_fs_watch::WatchError::PathNotFound)));
+        assert!(matches!(registry.poll("test.plugin", &FsWatchScope::Unrestricted, &t), Err(wit_fs_watch::WatchError::PathNotFound)));
     }
 
     /// Edge case: a plugin already at its target quota gets
@@ -556,21 +629,21 @@ mod fs_watch_registry_tests {
         for _ in 0..FS_WATCH_MAX_TARGETS_PER_PLUGIN {
             let dir = tempfile::tempdir().expect("tempdir create failed");
             let t = target(dir.path(), &["created"]);
-            registry.poll("quota.plugin", &t).expect("poll under quota failed");
+            registry.poll("quota.plugin", &FsWatchScope::Unrestricted, &t).expect("poll under quota failed");
             dirs.push(dir);
         }
 
         let overflow_dir = tempfile::tempdir().expect("tempdir create failed");
         let overflow_target = target(overflow_dir.path(), &["created"]);
         assert!(matches!(
-            registry.poll("quota.plugin", &overflow_target),
+            registry.poll("quota.plugin", &FsWatchScope::Unrestricted, &overflow_target),
             Err(wit_fs_watch::WatchError::QuotaExceeded)
         ));
 
         // Re-polling an existing target is not a "new" one — must still
         // succeed at exactly the quota.
         let existing = target(dirs[0].path(), &["created"]);
-        assert!(registry.poll("quota.plugin", &existing).is_ok());
+        assert!(registry.poll("quota.plugin", &FsWatchScope::Unrestricted, &existing).is_ok());
     }
 
     /// `unwatch` on a target nobody is watching is a documented no-op, not
@@ -584,13 +657,7 @@ mod fs_watch_registry_tests {
     }
 
     fn empty_buffer(wanted: &[&str]) -> Arc<Mutex<TargetBuffer>> {
-        Arc::new(Mutex::new(TargetBuffer {
-            events: VecDeque::new(),
-            overflowed: false,
-            pending_rename_from: None,
-            last_pushed: None,
-            events_wanted: wanted.iter().map(|s| s.to_string()).collect(),
-        }))
+        Arc::new(Mutex::new(TargetBuffer::new(wanted.iter().map(|s| s.to_string()).collect())))
     }
 
     /// Normal case: a `RenameMode::Any` event (the catch-all `EventKind`
@@ -674,5 +741,82 @@ mod fs_watch_registry_tests {
         assert!(buf.overflowed);
         assert_eq!(buf.events.len(), 1);
         assert_eq!(buf.events[0].event_type, "created");
+    }
+
+    /// Edge case: a watch started with no lock held loses to one another poll
+    /// registered for the same target meanwhile, and the poll uses the
+    /// registered buffer instead of a second one.
+    #[test]
+    fn a_watch_started_after_the_same_target_was_registered_is_dropped() {
+        let dir = tempfile::tempdir().expect("tempdir create failed");
+        let registry = FsWatchRegistry::new();
+        let events = vec!["created".to_string()];
+        let key = WatchKey {
+            plugin_type_id: "race.plugin".to_string(),
+            path: std::fs::canonicalize(dir.path()).expect("canonicalize failed"),
+            recursive: false,
+            events: events.clone(),
+        };
+        let first = start_watch(&key.path, false, &events, true).expect("watch start failed");
+        let second = start_watch(&key.path, false, &events, true).expect("watch start failed");
+
+        let first_buffer = registry.adopt(key.clone(), first).expect("first adopt failed");
+        let second_buffer = registry.adopt(key, second).expect("second adopt failed");
+
+        assert!(Arc::ptr_eq(&first_buffer, &second_buffer));
+        assert_eq!(registry.lock_targets().len(), 1);
+    }
+
+    /// Edge case: a watch started while the plugin was under its quota is
+    /// refused if other polls filled the quota before it was registered.
+    #[test]
+    fn a_watch_started_before_the_quota_filled_is_refused_on_registration() {
+        let registry = FsWatchRegistry::new();
+        let mut dirs = Vec::new();
+        let events = vec!["created".to_string()];
+        let watch_of = |dir: &tempfile::TempDir| {
+            let path = std::fs::canonicalize(dir.path()).expect("canonicalize failed");
+            let key = WatchKey { plugin_type_id: "late.plugin".to_string(), path: path.clone(), recursive: false, events: events.clone() };
+            (key, start_watch(&path, false, &events, true).expect("watch start failed"))
+        };
+        let late = tempfile::tempdir().expect("tempdir create failed");
+        let (late_key, late_state) = watch_of(&late);
+
+        for _ in 0..FS_WATCH_MAX_TARGETS_PER_PLUGIN {
+            let dir = tempfile::tempdir().expect("tempdir create failed");
+            let (key, state) = watch_of(&dir);
+            registry.adopt(key, state).expect("adopt under quota failed");
+            dirs.push(dir);
+        }
+
+        assert!(matches!(registry.adopt(late_key, late_state), Err(wit_fs_watch::WatchError::QuotaExceeded)));
+        assert_eq!(registry.lock_targets().len(), FS_WATCH_MAX_TARGETS_PER_PLUGIN);
+    }
+
+    /// Edge case: a recursive watch inside a sandbox does not descend through
+    /// a symlink that leads outside the root, while the root's own files are
+    /// still reported.
+    #[cfg(unix)]
+    #[test]
+    fn a_sandboxed_recursive_watch_does_not_follow_a_symlink_out_of_the_root() {
+        let root = tempfile::tempdir().expect("tempdir create failed");
+        let outside = tempfile::tempdir().expect("tempdir create failed");
+        std::os::unix::fs::symlink(outside.path(), root.path().join("link")).expect("symlink failed");
+        let registry = FsWatchRegistry::new();
+        let scope = FsWatchScope::from_root(Some(root.path()));
+        let t = wit_fs_watch::WatchTarget {
+            path: root.path().to_string_lossy().to_string(),
+            recursive: true,
+            events: vec!["created".to_string()],
+        };
+
+        registry.poll("link.plugin", &scope, &t).expect("first poll (watch start) failed");
+        std::fs::write(outside.path().join("leak.txt"), b"x").expect("write failed");
+        std::fs::write(root.path().join("inside.txt"), b"x").expect("write failed");
+        std::thread::sleep(Duration::from_millis(800));
+
+        let names: Vec<String> =
+            registry.poll("link.plugin", &scope, &t).expect("second poll failed").events.into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["inside.txt"]);
     }
 }

@@ -133,11 +133,10 @@ fn truncate_chars(s: &mut String, max: usize) {
 /// modal and enforced by `ChatPanel.applyToggles()` on the frontend.
 ///
 /// `#[serde(default)]` at the struct level means each field independently falls
-/// back to its `Default` value when absent — a workflow saved before a given
-/// toggle existed (or with only some toggles customised) still deserializes
-/// correctly. No schema migration is needed: `Workflow` is stored as a single
-/// JSON blob (see `WorkflowDb::save`/`load`), so a new `#[serde(default)]`
-/// field is backwards- and forwards-compatible by construction.
+/// back to its `Default` value when absent, so a workflow saved before a toggle
+/// existed still deserializes. Adding a field this way needs no schema
+/// migration, but a build that predates the field drops it the next time it
+/// saves the workflow (see [`Workflow`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default)]
@@ -316,6 +315,11 @@ fn default_schema_version() -> String { CURRENT_VERSION.to_string() }
 /// Use [`Workflow::from_json`] to deserialize — it applies any pending schema
 /// migrations before deserializing. Field names are part of the wire contract
 /// with the TypeScript frontend; do not rename without a coordinated frontend update.
+///
+/// Keys this build does not know are ignored on load and not written back, so a
+/// build that predates a field loses it on its next save. A field added with
+/// `#[serde(default)]` keeps `schema_version` unchanged; bump the version
+/// instead when losing the field in an older build is not acceptable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(description = "A workflow document: nodes, the connections (edges) between them, and workflow-level settings. A file with an older schema_version is migrated when it is loaded."))]
@@ -353,7 +357,9 @@ pub struct Workflow {
     #[serde(default)]
     pub parallel_execution: bool,
     /// Maximum concurrent node tasks when `parallel_execution` is true.
-    /// `None` = use executor default (8). Reduce if hitting external rate limits.
+    /// The engine does not read this field: a host passes it to the executor,
+    /// which clamps it to the semaphore's valid range. `None` = executor
+    /// default (8). Reduce if hitting external rate limits.
     #[serde(default)]
     pub max_concurrent_nodes: Option<usize>,
     /// Workflow-scoped feature settings (currently: Chat panel toggles).

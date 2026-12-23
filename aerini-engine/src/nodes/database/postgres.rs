@@ -108,7 +108,8 @@ async fn pg_run(
         }
     }
     let rewritten = rewrite_pg_placeholders(query);
-    let mut q = sqlx::query(&rewritten);
+    // The node runs the workflow author's own SQL by design; the literal and read-only checks run before this and values go through binds.
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(rewritten));
     for p in params {
         q = pg_bind_one(q, p);
     }

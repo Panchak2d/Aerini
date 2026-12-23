@@ -43,6 +43,10 @@ export class CredentialPanel {
   private el: HTMLElement;
   private creds: Credential[] = [];
   private usage: Record<string, string[]> = {};
+  /** False when the last usage read failed, so "Not used by any workflow" is not claimed. */
+  private usageKnown = true;
+  /** Set while the last credential list read failed; the list is then not drawn as empty. */
+  private listError: string | null = null;
   private editing: EditingCredential | null = null;
   // Guards the async gap in startEdit/delete (before any confirm dialog is
   // up) — without it, clicking Edit on a second item while the first is
@@ -81,12 +85,15 @@ export class CredentialPanel {
   }
 
   private async refresh(): Promise<void> {
-    const [creds, usage] = await Promise.all([
-      listCredentials().catch(() => []),
-      listCredentialUsage().catch(() => ({})),
-    ]);
-    this.creds = creds;
-    this.usage = usage;
+    const [creds, usage] = await Promise.allSettled([listCredentials(), listCredentialUsage()]);
+    if (creds.status === "fulfilled") {
+      this.creds = creds.value;
+      this.listError = null;
+    } else {
+      this.listError = String(creds.reason);
+    }
+    this.usageKnown = usage.status === "fulfilled";
+    this.usage = usage.status === "fulfilled" ? usage.value : {};
     this.render();
   }
 
@@ -179,7 +186,12 @@ export class CredentialPanel {
             <span class="cred-key-backup-hint">Recover access if the OS keychain entry is ever lost — read this before you need it.</span>
           </div>
           <div id="cred-key-banner-slot"></div>
-          ${isEmpty ? `
+          ${this.listError !== null ? `
+          <div class="cred-empty-state" role="alert">
+            <div class="cred-empty-state-title">Could not load credentials</div>
+            <div class="cred-empty-state-desc"></div>
+            <button type="button" class="code-load-btn" id="cred-retry">Try again</button>
+          </div>` : isEmpty ? `
           <div class="cred-empty-state">
             <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity="0.4"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
             <div class="cred-empty-state-title">No credentials yet</div>
@@ -211,6 +223,11 @@ export class CredentialPanel {
     this.el.querySelector("#cred-close")!.addEventListener("click", () => this.hide());
     this.el.querySelector(".cred-panel-backdrop")!.addEventListener("click", () => this.hide());
     this.el.querySelector("#cred-key-backup")!.addEventListener("click", () => this.backupEncryptionKey());
+    const retryBtn = this.el.querySelector<HTMLButtonElement>("#cred-retry");
+    if (retryBtn) {
+      this.el.querySelector(".cred-empty-state-desc")!.textContent = this.listError;
+      retryBtn.addEventListener("click", () => void this.refresh());
+    }
     this.bindForm();
     this.bindList();
   }
@@ -228,9 +245,11 @@ export class CredentialPanel {
     }
     return this.creds.map(c => {
       const names = this.usage[c.id] ?? [];
-      const usageLabel = names.length
-        ? `Used by ${names.length} workflow${names.length === 1 ? "" : "s"}`
-        : "Not used by any workflow";
+      const usageLabel = !this.usageKnown
+        ? "Usage unknown"
+        : names.length
+          ? `Used by ${names.length} workflow${names.length === 1 ? "" : "s"}`
+          : "Not used by any workflow";
       const usageTitle = names.length ? names.join(", ") : usageLabel;
       return `
       <div class="cred-item${this.editing?.id === c.id ? " editing" : ""}" data-id="${escHtml(c.id)}">
@@ -238,7 +257,7 @@ export class CredentialPanel {
         <div class="cred-item-info">
           <div class="cred-item-name" title="${escHtml(c.name)}">${escHtml(c.name)}</div>
           <div class="cred-item-id" title="${escHtml(c.id)}">${escHtml(c.id)}</div>
-          <div class="cred-item-usage${names.length ? "" : " unused"}" title="${escHtml(usageTitle)}" data-tooltip="${escHtml(usageTitle)}">${escHtml(usageLabel)}</div>
+          <div class="cred-item-usage${names.length || !this.usageKnown ? "" : " unused"}" title="${escHtml(usageTitle)}" data-tooltip="${escHtml(usageTitle)}">${escHtml(usageLabel)}</div>
         </div>
         <span class="cred-item-type">${escHtml(credTypeLabel(c.cred_type))}</span>
         <div class="cred-item-actions">
@@ -344,12 +363,7 @@ export class CredentialPanel {
       selectedCredType   = t.value;
     }, selectedCredType));
 
-    // Provider is deliberately free text, not a closed enum — this metadata
-    // has to accept any string (a proxy alias, a self-hosted name), not just
-    // the built-in ids (see formatProviderLabel in field-renderer.ts). This
-    // picker is a convenience layer on top, same pattern as the Model field
-    // below: click to fill the four built-in ids, or keep typing anything
-    // else — the input stays the actual, authoritative value either way.
+    // Provider stays free text (proxy or self-hosted aliases); the picker only fills the built-in ids.
     const KNOWN_PROVIDERS = ["openai", "anthropic", "gemini", "local"];
     function refreshProviderPicker(): void {
       providerPickerSlot.innerHTML = "";
@@ -362,14 +376,7 @@ export class CredentialPanel {
     }
     refreshProviderPicker();
 
-    // "local" has no cloud default by design (any OpenAI-compatible local
-    // server, any port) — leaving Base URL blank under it resolves to an
-    // empty string and Fetch Models (and the node itself) fails immediately.
-    // That's correct, but the generic placeholder below actively told users
-    // to do the one thing guaranteed to break it. Ollama is the common case
-    // (the only local backend with its own sidebar preset), so swap in a
-    // concrete example and a one-click fill once Provider is actually
-    // "local"; any other local server still just needs its own URL typed in.
+    // "local" has no default URL, so blank Base URL fails; offer the Ollama default instead.
     const OLLAMA_DEFAULT_BASE_URL = "http://localhost:11434/v1";
     const GENERIC_BASE_URL_PLACEHOLDER = "Leave blank for provider default";
     const baseUrlHelpSlot = this.el.querySelector("#cred-base-url-help-slot") as HTMLElement;
@@ -386,12 +393,16 @@ export class CredentialPanel {
       baseUrlHelpSlot.appendChild(fillBtn);
     }
     refreshBaseUrlHelp();
-    // Keeps both the picker's own label and the Base URL help in sync with
-    // manual typing too, not just picker clicks — rebuilding a plain select
-    // on every keystroke is cheap (DOM construction only, no network).
-    providerInp.addEventListener("input", () => { refreshProviderPicker(); refreshBaseUrlHelp(); syncOllama(); });
-    baseUrlInp.addEventListener("input", syncOllama);
-    valInp.addEventListener("input", syncOllama);
+    // The probe carries the typed or saved secret to the Base URL, so while the
+    // URL could still be half-typed it only runs for this computer; any other
+    // server is probed once the user leaves the field.
+    const syncWhileTyping = (): void => {
+      if (!baseUrlInp.value.trim() || isLoopbackBaseUrl(baseUrlInp.value)) syncOllama();
+    };
+    providerInp.addEventListener("input", () => { refreshProviderPicker(); refreshBaseUrlHelp(); syncWhileTyping(); });
+    baseUrlInp.addEventListener("input", syncWhileTyping);
+    valInp.addEventListener("input", syncWhileTyping);
+    for (const inp of [providerInp, baseUrlInp, valInp]) inp.addEventListener("change", syncOllama);
 
     // Auto-slug ID from name — skipped entirely while editing, since the ID
     // field is read-only and re-deriving it would fight the locked value.
@@ -418,11 +429,7 @@ export class CredentialPanel {
           `<line x1="1" y1="1" x2="23" y2="23"/>`;
     });
 
-    // Mirrors the node popover's model picker: free-text Model is never
-    // blocked, success offers a dropdown on top of it, any failure silently
-    // leaves the text field alone. Reads Provider/Base URL/Secret Value off
-    // this form; a blank Secret Value while editing uses the saved secret,
-    // which the backend reads itself.
+    // A blank Secret Value while editing makes the backend use the saved secret.
     const FETCH_MODELS_LABEL = "Fetch Models";
     let fetchSeq = 0;
     const runFetch = async (afterChange = false): Promise<void> => {
@@ -476,9 +483,6 @@ export class CredentialPanel {
     };
     fetchModelsBtn.addEventListener("click", () => { void runFetch(); });
 
-    // Pull and Delete for a local Ollama server. Only shown once the backend
-    // probe says the Provider and Base URL on this form point at Ollama; a
-    // blank Secret Value while editing makes the backend use the saved one.
     const ollamaTarget = (): OllamaTarget | null => {
       const provider = providerInp.value.trim() || "auto";
       const base_url = baseUrlInp.value.trim();
@@ -583,7 +587,14 @@ export class CredentialPanel {
     const originalLabel = btn.textContent;
     btn.textContent = "Loading…";
     try {
-      const meta = await getCredentialMetadata(id).catch(() => null);
+      let meta: Awaited<ReturnType<typeof getCredentialMetadata>>;
+      try {
+        meta = await getCredentialMetadata(id);
+      } catch (e) {
+        // Saving without them would erase the stored provider, model and Base URL.
+        await showConfirm(`Could not read this credential's saved provider, model and Base URL, so it can't be edited right now: ${e}`);
+        return;
+      }
       this.editing = {
         id: cred.id, name: cred.name, cred_type: cred.cred_type,
         provider: meta?.provider ?? "", model: meta?.model ?? "", base_url: meta?.base_url ?? "",
@@ -599,6 +610,16 @@ export class CredentialPanel {
   private cancelEdit(): void {
     this.editing = null;
     this.render();
+  }
+}
+
+/** True for a URL whose host is this computer (localhost, 127.x.x.x, ::1). */
+export function isLoopbackBaseUrl(raw: string): boolean {
+  try {
+    const host = new URL(raw.trim()).hostname;
+    return host === "localhost" || host === "[::1]" || /^127(\.\d{1,3}){3}$/.test(host);
+  } catch {
+    return false;
   }
 }
 

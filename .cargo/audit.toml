@@ -1,31 +1,6 @@
 # Keep the ignore list identical to [advisories].ignore in deny.toml (checked by scripts/tests/test_deny_config.py).
 [advisories]
 ignore = [
-    # RUSTSEC-2023-0071: rsa 0.9.10 Marvin Attack timing side-channel.
-    # No patched version of rsa exists. This is a transitive dep via sqlx-mysql.
-    # Aerini does not use rsa directly; the MySQL auth handshake uses it internally.
-    #
-    # ACCEPTED RISK — with explicit operator scope:
-    # The "trusted infrastructure" assumption holds only when the operator controls
-    # the MySQL server that the Database node connects to. It does NOT hold when an
-    # untrusted user can configure the Database node's connection_url to point at an
-    # arbitrary MySQL server (e.g. an attacker-operated server in multi-tenant API
-    # deployments). In that scenario, the attacker can measure RSA timing during the
-    # TLS handshake to recover session material.
-    #
-    # If you run Aerini in API mode and allow untrusted callers to configure Database
-    # node connection strings, treat this advisory as unmitigated until sqlx ships
-    # a fix. See the "Dangerous nodes" section of docs/guide/security.md.
-    #
-    # Exploiting requires: sustained measurement of many handshakes by a
-    # network-adjacent attacker (high bar on WAN; realistic on LAN or same-host).
-    # Track upstream: https://github.com/launchbadge/sqlx/issues/3538
-    #
-    # TODO: re-check this suppression when sqlx >= 0.9 ships with a patched `rsa`
-    # dependency, and remove this entry once sqlx-mysql no longer pulls in the
-    # vulnerable rsa version.
-    "RUSTSEC-2023-0071",
-
     # RUSTSEC-2024-0429: glib 0.18.5 VariantStrIter unsoundness.
     # Patched only in glib >=0.20.0. Transitive via Tauri 2 → tao/wry/webkit2gtk → gtk 0.18 → glib ^0.18;
     # the newest tauri (2.12.0), tao (0.37.1), wry (0.57.0) and webkit2gtk (2.0.2) all still pin gtk ^0.18,

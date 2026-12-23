@@ -165,10 +165,9 @@ static REDIS_CONNS: Lazy<PoolCache<redis::aio::MultiplexedConnection>> = Lazy::n
 
 /// What the Postgres or MySQL driver may dial for a checked target.
 pub(super) struct SqlxTarget {
-    /// Validated addresses to dial in order, in place of the host name. Empty means the driver
-    /// dials the URL's host as written.
+    /// Validated addresses to dial in order. Empty means the driver dials the URL's host as written.
     pub(super) pinned: Vec<IpAddr>,
-    /// The URL's host is a DNS name that `pinned` replaces.
+    /// `pinned` was resolved from a DNS name.
     pub(super) from_name: bool,
     /// Pools dialled under different policies must not share a cache entry.
     pub(super) policy: SsrfPolicy,
@@ -192,22 +191,22 @@ impl SqlxTarget {
     fn connect_hint(&self) -> &'static str {
         if self.from_name {
             " (the connection was made to the resolved IP address, so no TLS server name was sent; \
-             a service that routes by server name needs sslmode=verify-full or ssl-mode=VERIFY_IDENTITY)"
+             a service that routes by server name needs ssl-mode=VERIFY_IDENTITY)"
         } else {
             ""
         }
     }
 }
 
-/// The addresses a driver is told to dial instead of `host`, or none when the driver must keep the
-/// name. The driver resolves the host name again when it connects, so a DNS server that answers
-/// differently the second time could steer the connection to an internal address. Dialling the
-/// validated address closes that, but the driver also uses the host as the TLS server name, so a
-/// name is kept only when the TLS mode verifies it (`verify-full`, `VERIFY_IDENTITY`): there a
-/// rebound host fails the certificate check. Addresses are sorted and capped so the same host
-/// maps to one cache entry however its answers are ordered.
-pub(super) fn pinned_addresses(addrs: &[IpAddr], is_domain: bool, verifies_hostname: bool) -> Vec<IpAddr> {
-    if is_domain && verifies_hostname {
+/// The addresses a driver is told to dial, or none when it must resolve the host name itself. A
+/// driver that resolves the name again when it connects can be steered to an internal address by
+/// a DNS server that answers differently the second time; dialling the validated address closes
+/// that. `keeps_name` is for MySQL with `VERIFY_IDENTITY`: the driver has one setting for both the
+/// dialled address and the TLS server name, so the name must stay, and a rebound host then fails
+/// the certificate check. Addresses are sorted and capped so the same host maps to one cache entry
+/// however its answers are ordered.
+pub(super) fn pinned_addresses(addrs: &[IpAddr], is_domain: bool, keeps_name: bool) -> Vec<IpAddr> {
+    if is_domain && keeps_name {
         return Vec::new();
     }
     let mut pinned = addrs.to_vec();
@@ -228,27 +227,48 @@ fn pg_connect_options(url: &str) -> Result<sqlx::postgres::PgConnectOptions, Str
     Ok(if carries_password { options } else { options.password("") })
 }
 
+/// The address the Postgres driver dials instead of the host when the URL carries `?hostaddr=`. The
+/// driver keeps the last one and has no getter for it.
+fn pg_hostaddr(url: &str) -> Option<String> {
+    url::Url::parse(url).ok()?.query_pairs().filter(|(k, _)| k == "hostaddr").map(|(_, v)| v.into_owned()).last()
+}
+
+/// One set of options per pinned address. The driver dials `hostaddr` and uses `host` only for TLS,
+/// so `verify-full` still checks the name while the checked address is the one connected to.
+/// Setting `hostaddr` also overrides a `PGHOSTADDR` environment variable.
+pub(super) fn pg_attempts(url: &str, pinned: &[IpAddr]) -> Result<Vec<sqlx::postgres::PgConnectOptions>, String> {
+    let mut base = pg_connect_options(url)?;
+    // TLS gets the spelling that was looked up: punycode for an international name, dotted form
+    // for a numeric one. With `?hostaddr=` the host was not looked up and stays as written.
+    if pg_hostaddr(url).is_none() {
+        if let Ok(name) = url::Host::parse(base.get_host()) {
+            base = base.host(&name.to_string());
+        }
+    }
+    Ok(pinned.iter().map(|ip| base.clone().hostaddr(*ip)).collect())
+}
+
 /// SSRF check on the host and port the Postgres or MySQL driver will dial. The
 /// driver lets query parameters (`?host=`, `?hostaddr=`, `?port=`, `?socket=`)
 /// override the URL's own host, so the URL host alone proves nothing. Unix
 /// sockets are refused: they bypass every network check.
 pub(super) async fn check_sqlx_target(url: &str, mysql: bool, policy: SsrfPolicy) -> Result<SqlxTarget, String> {
     use std::str::FromStr;
-    let (host, port, socket, verifies_hostname) = if mysql {
+    let (host, port, socket, keeps_name) = if mysql {
         let o = sqlx::mysql::MySqlConnectOptions::from_str(url)
             .map_err(|e| scrub_url_in_error(&format!("Invalid connection URL: {}", e)))?;
         let verifies = matches!(o.get_ssl_mode(), sqlx::mysql::MySqlSslMode::VerifyIdentity);
         (o.get_host().to_string(), o.get_port(), o.get_socket().is_some(), verifies)
     } else {
         let o = pg_connect_options(url)?;
-        let verifies = matches!(o.get_ssl_mode(), sqlx::postgres::PgSslMode::VerifyFull);
-        (o.get_host().to_string(), o.get_port(), o.get_socket().is_some() || o.get_host().starts_with('/'), verifies)
+        let dialed = pg_hostaddr(url).unwrap_or_else(|| o.get_host().to_string());
+        (dialed, o.get_port(), o.get_socket().is_some() || o.get_host().starts_with('/'), false)
     };
     if socket {
         return Err("Unix socket connections are not permitted. Use a host name or IP address.".to_string());
     }
     let validated = crate::nodes::util::resolve_db_host_validated(&host, port, policy).await?;
-    let pinned = pinned_addresses(&validated.addrs, validated.is_domain, verifies_hostname);
+    let pinned = pinned_addresses(&validated.addrs, validated.is_domain, keeps_name);
     Ok(SqlxTarget { from_name: validated.is_domain && !pinned.is_empty(), pinned, policy })
 }
 
@@ -334,14 +354,8 @@ pub fn start_pool_eviction_task(rt: &tokio::runtime::Handle) {
 
 pub(super) async fn get_pg_pool(url: &str, target: &SqlxTarget) -> Result<sqlx::PgPool, String> {
     PG_POOLS.get_or_connect_for(target.cache_key(url), target.pool_ttl(), || async {
-        let base = pg_connect_options(url)?;
-        let attempts: Vec<_> = if target.pinned.is_empty() {
-            vec![base]
-        } else {
-            target.pinned.iter().map(|ip| base.clone().host(&ip.to_string())).collect()
-        };
         let mut last_error = String::new();
-        for options in attempts {
+        for options in pg_attempts(url, &target.pinned)? {
             match sqlx::postgres::PgPoolOptions::new()
                 .acquire_timeout(POOL_CONNECT_TIMEOUT)
                 .connect_with(options)
@@ -349,7 +363,7 @@ pub(super) async fn get_pg_pool(url: &str, target: &SqlxTarget) -> Result<sqlx::
             {
                 Ok(pool) => return Ok(pool),
                 Err(e) => {
-                    last_error = scrub_url_in_error(&format!("Postgres connection failed: {}{}", e, target.connect_hint()));
+                    last_error = scrub_url_in_error(&format!("Postgres connection failed: {}", e));
                 }
             }
         }

@@ -1,48 +1,28 @@
-//! Persistent-across-completion performance aggregation — one layer above
-//! `mem_tracking`'s ephemeral per-run allocator groups.
+//! Performance aggregation that outlives a run, one layer above
+//! `mem_tracking`'s per-run allocator groups.
 //!
-//! # Why this module exists, not just a bigger `mem_tracking`
+//! `mem_tracking::snapshot()` is empty once a run ends, because its groups drop
+//! with the run's future. This module samples that snapshot while a run is in
+//! flight and freezes a [`PerformanceReport`] when the run finishes, so a UI can
+//! keep showing the numbers afterwards.
 //!
-//! `mem_tracking::GROUPS` holds a run's live-byte entry only while its
-//! `TrackedGroup` guard is alive — by design, it drops the instant the run's
-//! future resolves. So a plain read of `mem_tracking::snapshot()` after a run
-//! ends returns `[]`: nothing left to look at, even though the run's memory
-//! profile is exactly what a caller would want to inspect right after
-//! completion.
+//! # Key
 //!
-//! Extending `mem_tracking` itself to *not* drop on completion would fight
-//! its own stated design (idle = zero tracking overhead, ref-counted gate)
-//! and conflates two different questions: "what is the allocator doing
-//! right now" (that module's job) vs. "what did this run's memory profile
-//! look like end to end" (this module's job). Kept as a thin separate
-//! layer that *samples* the first and aggregates into the second.
+//! Live and recent entries are keyed by `workflow_id`, the same key
+//! `mem_tracking` uses. Concurrent runs of one workflow id share one live entry:
+//! the later run replaces the earlier one's entry, and each run still writes
+//! its own report when it ends. A caller that needs a per-execution identity
+//! (the `performance_reports` table) supplies its own row id when it persists.
 //!
-//! # Key — `workflow_id`, not a fresh run id
+//! # Metric
 //!
-//! Keyed by `workflow_id`, matching `mem_tracking`'s own key and the exact
-//! safety argument `executor::run()` already documents at its `mem_meta`
-//! construction site: desktop's `ActiveRunToken`, the server's
-//! `ApiState::exec_locks`, and `SchedulerDaemon`'s own exec-lock already
-//! guarantee at most one concurrent execution of a given `workflow_id`, so
-//! no separate per-call id is needed here either. A caller needing a
-//! *per-execution* persistent identity (e.g. the SQLite
-//! `performance_reports` table) supplies its own row id at persistence
-//! time — the same way `RunRecord.id` already works for `run_history`
-//! today (assembled by the caller, not by the engine).
+//! Allocator-attributed bytes from `mem_tracking`, not process RSS.
+//! [`PerformanceReport`] is flat because only one metric is collected.
 //!
-//! # Metric — allocator-attributed bytes, not process RSS
+//! # Status
 //!
-//! Reuses `mem_tracking::snapshot()`'s existing allocator-group byte counts
-//! as the sole live-metric source. Whole-process RSS is an explicitly
-//! *deferred* future metric — no `sysinfo` dependency added here.
-//! [`PerformanceReport`] is intentionally flat rather than pre-built around
-//! a metrics map for a metric not yet collected.
-//!
-//! # Status vocabulary
-//!
-//! Reuses `run_history`'s existing three-value vocabulary — see
-//! [`PerfStatus`] — rather than inventing a fourth ("cancelled") value
-//! nothing else in this app can currently produce.
+//! [`PerfStatus`] reuses `run_history`'s status values. A run dropped before it
+//! finishes (task abort, host shutdown) writes no report.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,31 +33,24 @@ use dashmap::DashMap;
 use once_cell::sync::Lazy;
 use tokio::time::Duration;
 
-/// Sampling cadence — mid of this feature's 100–250ms spec range, and the
-/// same cadence `statusbar-fields.ts`'s own UI poll already uses elsewhere
-/// in this product (HIGH confidence: a deliberate consistency pick, not an
-/// independently load-tested value).
 const SAMPLE_INTERVAL_MS: u64 = 150;
 
-/// Once a run's `history` exceeds this many samples, it is halved (every
-/// second sample dropped) rather than grown further — bounded memory
-/// regardless of run length, per this feature's "the monitor must not
-/// itself become a memory problem" requirement. 512 samples @ 150ms is
-/// ~77s of full-resolution history before the first halving; halving is
-/// O(n) but runs once per doubling of run duration, not once per tick.
+/// Past this many samples a run's `history` is halved (every second sample
+/// dropped), which bounds memory regardless of run length.
 const MAX_HISTORY_SAMPLES: usize = 512;
 
+/// Most workflows kept in [`RECENT`]. Storing a report for a new workflow at
+/// the limit evicts the report that finished longest ago.
+const MAX_RECENT_REPORTS: usize = 256;
+
 fn now_ms() -> u64 {
-    // Same fallback convention as `mem_tracking::now_ms` (cited) — a
-    // pre-1970 system clock isn't worth failing a diagnostics feature over.
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
-/// Reuses `run_history`'s existing status vocabulary (see module doc
-/// comment, "Status vocabulary").
+/// The `status` values `run_history` writes for a finished run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PerfStatus {
@@ -87,12 +60,7 @@ pub enum PerfStatus {
 }
 
 impl PerfStatus {
-    /// `run_history`'s `status` column strings, exactly (VERIFIED against
-    /// `db::run_history::save_run_started`/`save_run` — neither ever writes
-    /// anything besides these plus `"interrupted"`, which is swept in by
-    /// `WorkflowDb::open` on next startup, never written by a live run —
-    /// not reachable from this enum by construction, so not represented
-    /// here).
+    /// The matching `run_history` `status` column string.
     pub fn as_db_str(self) -> &'static str {
         match self {
             PerfStatus::Running => "running",
@@ -108,24 +76,15 @@ pub struct HistorySample {
     pub bytes: u64,
 }
 
-/// A performance profile for one workflow execution.
-///
-/// Immutable once built (by `finalize()` or `get_live_snapshot()`) — safe
-/// to hand to any caller (a SQLite writer, an IPC/REST layer, a UI
-/// panel/popover) without further synchronization.
-///
-/// Deliberately flat (no nested "metrics" map) — only one metric is
-/// collected today. Adding a second (RSS, CPU, thread count, ...) later
-/// means adding fields here, not retrofitting a map nothing uses yet.
+/// A performance profile for one workflow execution. Immutable once built, so
+/// it can be handed to any caller without synchronization.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PerformanceReport {
     pub workflow_id: String,
     pub status: PerfStatus,
     pub started_at_ms: u64,
-    /// The run's actual completion time when `status != Running`. When
-    /// `status == Running` (only possible via `get_live_snapshot`, never
-    /// via `finalize`), this is instead "as of" — the timestamp this
-    /// particular in-progress reading was taken, not a real completion.
+    /// Completion time when `status != Running`. For a live snapshot
+    /// (`Running`) it is the time the reading was taken.
     pub finished_at_ms: u64,
     pub duration_ms: u64,
     pub sampling_interval_ms: u64,
@@ -135,15 +94,15 @@ pub struct PerformanceReport {
     pub peak_at_ms: u64,
     pub minimum_bytes: u64,
     pub average_bytes: u64,
-    /// Signed — a run can legitimately end below its own baseline (a node
-    /// frees a large buffer it allocated earlier in the same run).
+    /// Signed: a run can end below its baseline when a node frees a buffer it
+    /// allocated earlier in the run.
     pub delta_bytes: i64,
     pub sample_count: u64,
     pub history: Vec<HistorySample>,
 }
 
-/// Mutable, in-progress counterpart of [`PerformanceReport`]. Lives in
-/// [`LIVE`] for exactly one run's duration.
+/// Mutable counterpart of [`PerformanceReport`], held in [`LIVE`] while a run
+/// is in flight.
 struct LiveState {
     started_at_ms: u64,
     baseline_bytes: u64,
@@ -153,11 +112,6 @@ struct LiveState {
     minimum_bytes: AtomicU64,
     sum_bytes: AtomicU64,
     sample_count: AtomicU64,
-    // A lock, not an atomic Vec (there's no such primitive) — pushes are
-    // one per ~150ms tick, and the occasional halving pass touches the
-    // whole Vec; neither is a per-allocation hot path, so contention here
-    // is not a concern (same reasoning `mem_tracking::TRACKING_GATE`'s own
-    // coarser-grained Mutex already relies on).
     history: Mutex<Vec<HistorySample>>,
 }
 
@@ -172,10 +126,8 @@ impl LiveState {
             peak_at_ms: AtomicU64::new(started_at_ms),
             minimum_bytes: AtomicU64::new(baseline_bytes),
             sum_bytes: AtomicU64::new(baseline_bytes),
-            // Seeded to 1, not 0: the baseline reading above already counts
-            // as sample #1, so a run that finishes inside one sampling
-            // period still has a non-garbage average/history instead of a
-            // divide-by-zero or an empty series.
+            // The baseline reading is sample #1, so a run shorter than one
+            // sampling period still has a non-empty series.
             sample_count: AtomicU64::new(1),
             history: Mutex::new(vec![HistorySample { at_ms: started_at_ms, bytes: baseline_bytes }]),
         }
@@ -186,10 +138,6 @@ impl LiveState {
         self.sum_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.sample_count.fetch_add(1, Ordering::Relaxed);
 
-        // `AtomicU64` has no stable `fetch_max`/`fetch_min` used elsewhere
-        // in this crate to follow (`mem_tracking.rs` only uses
-        // `fetch_add`/`fetch_sub`) — a compare-exchange loop is the
-        // standard portable equivalent.
         let mut prev_peak = self.peak_bytes.load(Ordering::Relaxed);
         while bytes > prev_peak {
             match self.peak_bytes.compare_exchange_weak(
@@ -212,12 +160,31 @@ impl LiveState {
         let mut hist = self.history.lock().unwrap_or_else(|e| e.into_inner());
         hist.push(HistorySample { at_ms, bytes });
         if hist.len() > MAX_HISTORY_SAMPLES {
-            // Halve: keep every 2nd sample. Cheap, deterministic, and
-            // preserves overall shape (a spike may lose a little
-            // precision, never disappears entirely) — the "efficient
-            // downsampling strategy" this feature's spec calls for.
             let halved: Vec<HistorySample> = hist.iter().step_by(2).copied().collect();
             *hist = halved;
+        }
+    }
+
+    /// Builds a report from the current counters.
+    fn report(&self, workflow_id: &str, status: PerfStatus, finished_at_ms: u64) -> PerformanceReport {
+        let sample_count = self.sample_count.load(Ordering::Relaxed);
+        let final_bytes = self.current_bytes.load(Ordering::Relaxed);
+        PerformanceReport {
+            workflow_id: workflow_id.to_string(),
+            status,
+            started_at_ms: self.started_at_ms,
+            finished_at_ms,
+            duration_ms: finished_at_ms.saturating_sub(self.started_at_ms),
+            sampling_interval_ms: SAMPLE_INTERVAL_MS,
+            baseline_bytes: self.baseline_bytes,
+            final_bytes,
+            peak_bytes: self.peak_bytes.load(Ordering::Relaxed),
+            peak_at_ms: self.peak_at_ms.load(Ordering::Relaxed),
+            minimum_bytes: self.minimum_bytes.load(Ordering::Relaxed),
+            average_bytes: self.sum_bytes.load(Ordering::Relaxed) / sample_count.max(1),
+            delta_bytes: final_bytes as i64 - self.baseline_bytes as i64,
+            sample_count,
+            history: self.history.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
 }
@@ -225,16 +192,30 @@ impl LiveState {
 static LIVE: Lazy<DashMap<String, Arc<LiveState>>> = Lazy::new(DashMap::new);
 static RECENT: Lazy<DashMap<String, PerformanceReport>> = Lazy::new(DashMap::new);
 
-/// Sum of every currently-live run/node allocator byte count for one
-/// `workflow_id`, straight from `mem_tracking::snapshot()` (VERIFIED —
-/// same fields `mem-summary.ts::summarizeMemory` already sums on the
-/// frontend; ported here so the aggregation logic lives in one place
-/// shared by desktop and server, not duplicated per frontend). `0` both
-/// when the workflow isn't running and when it is running but has
-/// (legitimately) allocated nothing yet through tracked groups — this
-/// function alone can't distinguish those; every caller in this module
-/// only calls it while a run is already known to be in flight, so that
-/// ambiguity never matters here.
+/// Holds a run's [`LIVE`] entry. Dropping it removes the entry, but only if it
+/// is still this run's, so a dropped `monitor_run` future (task abort, host
+/// shutdown) cannot leave a phantom running workflow behind.
+struct LiveGuard {
+    workflow_id: String,
+    live: Arc<LiveState>,
+}
+
+impl LiveGuard {
+    fn register(workflow_id: String, live: Arc<LiveState>) -> Self {
+        LIVE.insert(workflow_id.clone(), Arc::clone(&live));
+        Self { workflow_id, live }
+    }
+}
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        LIVE.remove_if(&self.workflow_id, |_, current| Arc::ptr_eq(current, &self.live));
+    }
+}
+
+/// Live allocator bytes (run group plus its node groups) for one workflow, from
+/// `mem_tracking::snapshot()`. `0` both when the workflow is not running and
+/// when it has allocated nothing yet; callers only ask while a run is in flight.
 fn total_live_bytes_for(workflow_id: &str) -> u64 {
     crate::mem_tracking::snapshot()
         .into_iter()
@@ -246,23 +227,12 @@ fn total_live_bytes_for(workflow_id: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Runs `inner` to completion, sampling `mem_tracking`'s live byte count
-/// for `workflow_id` roughly every [`SAMPLE_INTERVAL_MS`] while it does,
-/// and depositing a frozen [`PerformanceReport`] into the recent-report
-/// store the moment it finishes — see the module doc comment for why this
-/// is a separate layer from `mem_tracking`'s own ephemeral registry.
+/// Runs `inner` to completion, sampling `workflow_id`'s live bytes about every
+/// [`SAMPLE_INTERVAL_MS`], then stores a frozen [`PerformanceReport`].
 ///
-/// `status_of` maps `inner`'s output to a [`PerfStatus`] for the finished
-/// report — passed in rather than hardcoded, because this function has no
-/// way to inspect a generic `T` for success/failure itself. The one real
-/// caller (`executor::run()`) already knows exactly how to answer that for
-/// its own `Result<WorkflowResult, EngineError>`.
-///
-/// Does not require `F: 'static` (unlike a `tokio::spawn`-based sampler
-/// would) — the sampling loop runs via `tokio::select!` in this same
-/// `async fn`'s own body, borrowing nothing beyond this call's stack, the
-/// same technique `mem_tracking::TrackedFuture` already uses for its own
-/// per-poll group re-entry (cited in that module).
+/// `status_of` maps `inner`'s output to the report's [`PerfStatus`], since a
+/// generic `T` cannot be inspected here. The sampler runs inside this future
+/// via `select!` rather than a spawned task, so `F` need not be `'static`.
 pub async fn monitor_run<F, T>(
     workflow_id: String,
     inner: F,
@@ -273,15 +243,13 @@ where
 {
     let baseline = total_live_bytes_for(&workflow_id);
     let live = Arc::new(LiveState::new(baseline));
-    LIVE.insert(workflow_id.clone(), Arc::clone(&live));
+    let _guard = LiveGuard::register(workflow_id.clone(), Arc::clone(&live));
 
     tokio::pin!(inner);
     let mut ticker = tokio::time::interval(Duration::from_millis(SAMPLE_INTERVAL_MS));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // `Interval::tick()`'s first call resolves immediately (documented
-    // tokio behavior) — consumed here so it isn't double-counted against
-    // the sample `LiveState::new` already seeded above; the loop below is
-    // then genuinely spaced ~SAMPLE_INTERVAL_MS apart from this point on.
+    // The first tick of a tokio interval resolves immediately; consume it so
+    // the baseline sample is not counted twice.
     ticker.tick().await;
 
     let output = loop {
@@ -295,113 +263,46 @@ where
         }
     };
 
-    finalize(&workflow_id, &live, status_of(&output));
-
-    // Defensive: only remove the LIVE entry if it's still *this* run's
-    // LiveState (guards blast radius if the "≤1 concurrent run per
-    // workflow_id" assumption documented above is ever violated elsewhere).
-    // Cheap to add; doesn't attempt to fully own a cross-module concurrency
-    // guarantee this module doesn't own.
-    let should_remove = LIVE.get(&workflow_id).map(|e| Arc::ptr_eq(&e, &live)).unwrap_or(false);
-    if should_remove {
-        LIVE.remove(&workflow_id);
-    }
-
+    store_recent(live.report(&workflow_id, status_of(&output), now_ms()));
     output
 }
 
-fn finalize(workflow_id: &str, live: &LiveState, status: PerfStatus) {
-    let finished_at_ms = now_ms();
-    let sample_count = live.sample_count.load(Ordering::Relaxed);
-    let sum = live.sum_bytes.load(Ordering::Relaxed);
-    let final_bytes = live.current_bytes.load(Ordering::Relaxed);
-    let baseline_bytes = live.baseline_bytes;
-
-    let report = PerformanceReport {
-        workflow_id: workflow_id.to_string(),
-        status,
-        started_at_ms: live.started_at_ms,
-        finished_at_ms,
-        duration_ms: finished_at_ms.saturating_sub(live.started_at_ms),
-        sampling_interval_ms: SAMPLE_INTERVAL_MS,
-        baseline_bytes,
-        final_bytes,
-        peak_bytes: live.peak_bytes.load(Ordering::Relaxed),
-        peak_at_ms: live.peak_at_ms.load(Ordering::Relaxed),
-        minimum_bytes: live.minimum_bytes.load(Ordering::Relaxed),
-        // `sample_count` is always >= 1 (`LiveState::new` seeds it), so
-        // this division is safe without a zero-guard; `.max(1)` here is
-        // belt-and-suspenders against a future refactor removing that seed.
-        average_bytes: sum / sample_count.max(1),
-        delta_bytes: final_bytes as i64 - baseline_bytes as i64,
-        sample_count,
-        history: live.history.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-    };
-
-    RECENT.insert(workflow_id.to_string(), report);
+fn store_recent(report: PerformanceReport) {
+    if RECENT.len() >= MAX_RECENT_REPORTS && !RECENT.contains_key(&report.workflow_id) {
+        let oldest = RECENT
+            .iter()
+            .min_by_key(|e| e.value().finished_at_ms)
+            .map(|e| e.key().clone());
+        if let Some(key) = oldest {
+            RECENT.remove(&key);
+        }
+    }
+    RECENT.insert(report.workflow_id.clone(), report);
 }
 
-/// Non-destructive read of the given workflow's most recently *finished*
-/// report — `None` until at least one run of it has completed since
-/// process start (or since [`clear_recent`] was called). Repeated calls
-/// return the same report until the *next* run overwrites it — this is
-/// what lets a UI keep showing a run's numbers after it ends instead of
-/// reverting to blank the instant `mem_tracking` drops the live group.
+/// The workflow's most recently finished report, or `None` until one run of it
+/// has finished since process start (or since [`clear_recent`]). Repeated
+/// calls return the same report until the next run replaces it.
 pub fn get_recent_report(workflow_id: &str) -> Option<PerformanceReport> {
     RECENT.get(workflow_id).map(|r| r.clone())
 }
 
-/// Drops the stored recent report for `workflow_id`, if any. Idempotent:
-/// calling it with nothing stored is a no-op, not an error.
+/// Drops the stored report for `workflow_id`. A no-op when none is stored.
 pub fn clear_recent(workflow_id: &str) {
     RECENT.remove(workflow_id);
 }
 
-/// Builds an immutable, point-in-time [`PerformanceReport`] snapshot from a
-/// still-running workflow's live counters. Shared by [`get_live_snapshot`]
-/// (single workflow) and [`all_live_snapshots`] (all workflows) so the two
-/// can never drift out of sync with each other's field-by-field construction.
-fn build_live_report(workflow_id: &str, live: &LiveState) -> PerformanceReport {
-    let now = now_ms();
-    let sample_count = live.sample_count.load(Ordering::Relaxed);
-    let sum = live.sum_bytes.load(Ordering::Relaxed);
-    let final_bytes = live.current_bytes.load(Ordering::Relaxed);
-    PerformanceReport {
-        workflow_id: workflow_id.to_string(),
-        status: PerfStatus::Running,
-        started_at_ms: live.started_at_ms,
-        finished_at_ms: now,
-        duration_ms: now.saturating_sub(live.started_at_ms),
-        sampling_interval_ms: SAMPLE_INTERVAL_MS,
-        baseline_bytes: live.baseline_bytes,
-        final_bytes,
-        peak_bytes: live.peak_bytes.load(Ordering::Relaxed),
-        peak_at_ms: live.peak_at_ms.load(Ordering::Relaxed),
-        minimum_bytes: live.minimum_bytes.load(Ordering::Relaxed),
-        average_bytes: sum / sample_count.max(1),
-        delta_bytes: final_bytes as i64 - live.baseline_bytes as i64,
-        sample_count,
-        history: live.history.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-    }
-}
-
-/// A point-in-time read of a run currently in progress — `None` if
-/// `workflow_id` isn't running right now. Exposed for a future live-panel
-/// "watch it happen" view; not currently called anywhere in this crate.
+/// A point-in-time read of a run in progress, or `None` if `workflow_id` is not
+/// running. Not called inside this crate; exposed for a live view.
 pub fn get_live_snapshot(workflow_id: &str) -> Option<PerformanceReport> {
     let live = LIVE.get(workflow_id)?;
-    Some(build_live_report(workflow_id, live.value()))
+    Some(live.report(workflow_id, PerfStatus::Running, now_ms()))
 }
 
-/// A point-in-time read of *every* workflow currently in progress at once —
-/// the "all live" counterpart `get_live_snapshot` alone can't provide, for a
-/// caller that needs to broadcast every concurrently-running workflow at
-/// once rather than a single "currently open" `workflow_id`. Mirrors
-/// `mem_tracking::snapshot()`'s own `DashMap::iter()` + `entry.value()`
-/// pattern (same construct that module already uses).
+/// A point-in-time read of every workflow in progress.
 pub fn all_live_snapshots() -> Vec<PerformanceReport> {
     LIVE.iter()
-        .map(|entry| build_live_report(entry.key(), entry.value()))
+        .map(|entry| entry.value().report(entry.key(), PerfStatus::Running, now_ms()))
         .collect()
 }
 
@@ -409,18 +310,8 @@ pub fn all_live_snapshots() -> Vec<PerformanceReport> {
 mod tests {
     use super::*;
 
-    // NOTE ON TEST ISOLATION: unlike `mem_tracking::tests`'s `TEST_SERIAL`
-    // (needed there because `TRACKING_GATE` is one shared, unkeyed
-    // counter every test bumps), every test below uses its own globally
-    // unique `workflow_id` string as the `LIVE`/`RECENT` DashMap key, so
-    // concurrently-running `#[tokio::test]`s in this binary cannot
-    // observe each other's entries — no shared-state race to serialize
-    // against. `total_live_bytes_for` does read the real, process-global
-    // `mem_tracking::snapshot()`, but no test here registers a
-    // `TrackedGroup`, so it deterministically reads 0 regardless of what
-    // else is running (same "no real #[global_allocator] hook fires in a
-    // plain #[test] binary" limitation `mem_tracking::tests`'s own note
-    // already documents — inherited, not newly introduced here).
+    // Each test uses its own workflow id, so concurrent tests never share a
+    // `LIVE` or `RECENT` entry.
 
     #[test]
     fn live_state_record_tracks_peak_minimum_average_and_bounds_history() {
@@ -436,11 +327,7 @@ mod tests {
         assert_eq!(state.sample_count.load(Ordering::Relaxed), 4);
         assert_eq!(state.sum_bytes.load(Ordering::Relaxed), 420);
 
-        // Edge case: push well past MAX_HISTORY_SAMPLES and confirm the
-        // buffer is bounded (halved, not grown without limit), while the
-        // aggregate counters above (peak/min/sum) — which don't live in
-        // the history Vec — stay correct regardless of how many times
-        // history itself gets halved.
+        // History is halved past the cap while the aggregate counters stay exact.
         for i in 0..(MAX_HISTORY_SAMPLES * 2) {
             state.record(100, 4000 + i as u64);
         }
@@ -495,8 +382,7 @@ mod tests {
     #[tokio::test]
     async fn monitor_run_samples_periodically_while_the_run_is_still_in_progress() {
         let wf = "wf_perfmon_periodic_test".to_string();
-        // Long enough to guarantee at least one real 150ms tick fires
-        // beyond the baseline seed, short enough to keep the test fast.
+        // Spans more than two sampling ticks.
         monitor_run(wf.clone(), async {
             tokio::time::sleep(Duration::from_millis(340)).await;
         }, |_: &()| PerfStatus::Success).await;
@@ -509,15 +395,12 @@ mod tests {
         );
     }
 
-    // all_live_snapshots must report every concurrently-running workflow at once, 
-    // and must not include one that has already finished.
     #[tokio::test]
     async fn all_live_snapshots_reports_every_running_workflow_and_excludes_finished_ones() {
         let wf_a = "wf_perfmon_all_live_a".to_string();
         let wf_b = "wf_perfmon_all_live_b".to_string();
         let wf_done = "wf_perfmon_all_live_done".to_string();
 
-        // wf_done finishes before either A/B starts — must not appear below.
         monitor_run(wf_done.clone(), async {}, |_: &()| PerfStatus::Success).await;
 
         let (_, _) = tokio::join!(
@@ -525,12 +408,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }, |_: &()| PerfStatus::Success),
             monitor_run(wf_b.clone(), async {
-                // Bounded, not an unbounded loop: if all_live_snapshots()
-                // were ever broken (the thing this test exists to catch),
-                // an unbounded retry would hang the suite instead of
-                // failing. 50 * 10ms = 500ms ceiling, well past the point
-                // both entries are expected (both insert into LIVE before
-                // either inner future is polled at all).
+                // Bounded retry so a broken read fails instead of hanging.
                 let mut snapshots = Vec::new();
                 let mut found = false;
                 for _ in 0..50 {
@@ -554,7 +432,6 @@ mod tests {
             }, |_: &()| PerfStatus::Success),
         );
 
-        // Edge case: once both finish, neither remains in a fresh read.
         let after = all_live_snapshots();
         assert!(after.iter().all(|r| r.workflow_id != wf_a && r.workflow_id != wf_b));
     }
@@ -568,7 +445,35 @@ mod tests {
         clear_recent(&wf);
         assert!(get_recent_report(&wf).is_none());
 
-        // Idempotent — clearing an already-empty entry is not an error.
         clear_recent(&wf);
+    }
+
+    #[tokio::test]
+    async fn dropping_monitor_run_mid_run_removes_the_live_entry_and_writes_no_report() {
+        let wf = "wf_perfmon_drop_test".to_string();
+        let run = monitor_run(wf.clone(), std::future::pending::<()>(), |_: &()| PerfStatus::Success);
+
+        let outcome = tokio::time::timeout(Duration::from_millis(50), run).await;
+
+        assert!(outcome.is_err(), "the pending run must not finish");
+        assert!(get_live_snapshot(&wf).is_none(), "a dropped run must not stay live");
+        assert!(get_recent_report(&wf).is_none(), "a dropped run writes no report");
+    }
+
+    #[test]
+    fn recent_reports_are_bounded_and_the_oldest_finished_is_evicted() {
+        let report = |i: usize| {
+            LiveState::new(0).report(&format!("wf_perfmon_cap_{i}"), PerfStatus::Success, i as u64)
+        };
+        for i in 0..=MAX_RECENT_REPORTS {
+            store_recent(report(i));
+        }
+
+        assert!(get_recent_report("wf_perfmon_cap_0").is_none(), "oldest report is evicted");
+        assert!(get_recent_report(&format!("wf_perfmon_cap_{MAX_RECENT_REPORTS}")).is_some());
+
+        for i in 0..=MAX_RECENT_REPORTS {
+            clear_recent(&format!("wf_perfmon_cap_{i}"));
+        }
     }
 }

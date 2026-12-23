@@ -173,7 +173,7 @@ impl SchedulerDaemon {
     }
 
     /// Disable Database nodes for all workflows run by this scheduler.
-    /// Recommended for multi-tenant API deployments (SSRF surface + RUSTSEC-2023-0071).
+    /// Recommended for multi-tenant API deployments to reduce the SSRF surface.
     pub fn with_database_disabled(mut self, disabled: bool) -> Self {
         self.database_exec_disabled = disabled;
         self
@@ -847,18 +847,10 @@ pub fn extract_trigger(workflow: &Workflow) -> Result<TriggerKind, String> {
             Ok(TriggerKind::Webhook { port, path, method, secret, dedup_window_secs, validate_timestamp })
         }
         "manual_trigger" => Ok(TriggerKind::Manual),
-        // Any other node type is a candidate plugin-sourced trigger, using the
-        // entry node's own type_id/config directly — the same convention an
-        // installed plugin's type_id already uses as its node_type_id
-        // elsewhere in this codebase. Whether a plugin actually exporting
-        // `trigger` with this type_id is installed is not checked here; like
-        // `Cron`'s expr above (only validated once `run_job_loop` starts, via
-        // `next_cron_delay_secs`), that check happens when the job's loop
-        // begins (`PluginLoader::start_trigger`), surfacing through the same
-        // `scheduler-status` error event as any other trigger failure. This
-        // also means an unrecognised or mistyped node type is no longer
-        // rejected synchronously here — a deliberate trade-off, not an
-        // oversight.
+        // Any other node type is a candidate plugin trigger and uses the entry node's type_id and config.
+        // Whether a plugin exporting `trigger` with this type_id is installed is not checked here: like
+        // `Cron`'s expr above, it is checked when the job's loop begins (`PluginLoader::start_trigger`),
+        // and a failure surfaces through the same `scheduler-status` error event as any other trigger.
         other => Ok(TriggerKind::Plugin {
             type_id: other.to_string(),
             config:  node.config.to_string(),

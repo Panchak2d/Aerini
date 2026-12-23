@@ -233,46 +233,58 @@ impl Default for NodePorts {
 /// # Built-in protection
 ///
 /// After all built-in nodes are registered, call [`seal_builtins`] to lock the
-/// current set of type IDs as reserved. Any subsequent [`register_plugin`] call
-/// whose `type_id` collides with a built-in is rejected with an error and a
-/// `WARN`-level log, preventing malicious or misconfigured WASM plugins from
-/// silently replacing built-in node implementations.
+/// current set of type IDs as reserved. Any later [`register_plugin`] call whose
+/// `type_id` collides with a built-in is rejected with an error and a `WARN`
+/// log, so a WASM plugin cannot replace a built-in node. A registry that was
+/// never sealed is sealed by its first `register_plugin` call, with whatever
+/// nodes are registered at that moment.
 pub struct NodeRegistry {
     nodes:    HashMap<String, Arc<dyn Node>>,
     builtins: HashSet<String>,
+    sealed:   bool,
 }
 
 impl NodeRegistry {
     pub fn new() -> Self {
-        Self { nodes: HashMap::new(), builtins: HashSet::new() }
+        Self { nodes: HashMap::new(), builtins: HashSet::new(), sealed: false }
     }
 
     /// Register a built-in node implementation, keyed by its [`Node::type_id`].
     ///
-    /// If a node with the same `type_id` is already registered it is silently
-    /// replaced — duplicates among builtins indicate a programming error but are
-    /// not fatal. Call [`seal_builtins`] after all built-ins are registered.
+    /// A node with the same `type_id` is silently replaced; duplicates among
+    /// built-ins are a programming error but not fatal. Call [`seal_builtins`]
+    /// after all built-ins are registered.
     pub fn register(&mut self, node: Arc<dyn Node>) {
         self.nodes.insert(node.type_id().to_string(), node);
     }
 
     /// Lock the current set of registered type IDs as the built-in namespace.
     ///
-    /// Must be called once, after [`crate::nodes::register_builtins`] and before
-    /// any [`register_plugin`] call. Subsequent plugin registrations that collide
-    /// with a sealed type ID are rejected.
+    /// Call once, after [`crate::nodes::register_builtins`] and before any
+    /// [`register_plugin`] call. Plugin registrations that collide with a sealed
+    /// type ID are rejected.
     pub fn seal_builtins(&mut self) {
         self.builtins = self.nodes.keys().cloned().collect();
+        self.sealed = true;
     }
 
     /// Register a WASM plugin node.
     ///
-    /// Returns `Err` if the plugin's `type_id` conflicts with a sealed built-in.
+    /// Returns `Err` if the plugin's `type_id` conflicts with a built-in. An
+    /// unsealed registry is sealed first (with a `WARN` log), so a host that
+    /// forgot [`seal_builtins`] still keeps its built-ins.
+    ///
     /// Returns `Ok(false)` (rather than `Ok(true)`) when the `type_id` was already
-    /// claimed by a different plugin — the new node still wins (last-registered),
-    /// but callers can use this signal to surface the collision instead of only
-    /// logging it. A `WARN` log is emitted in both the error case and this case.
+    /// claimed by a different plugin: the new node wins (last registered), and the
+    /// caller can surface the collision. A `WARN` log is written in both cases.
     pub fn register_plugin(&mut self, node: Arc<dyn Node>) -> Result<bool, String> {
+        if !self.sealed {
+            tracing::warn!(
+                "register_plugin called before seal_builtins; sealing the {} registered nodes as built-ins",
+                self.nodes.len()
+            );
+            self.seal_builtins();
+        }
         let id = node.type_id();
         if self.builtins.contains(id) {
             let msg = format!("plugin type_id '{id}' conflicts with a built-in node — rejected");
@@ -316,14 +328,10 @@ impl Default for NodeRegistry {
 /// to observe updates (e.g. a rebuilt [`NodeRegistry`] after installing a
 /// plugin) without restarting the process.
 ///
-/// `current()` clones the `Arc` under a read lock and returns immediately —
-/// the lock is never held across an `.await`. A workflow run captures its
-/// own `current()` snapshot once, at the start of the run, and holds that
-/// `Arc` for the run's entire duration: a `reload()` call therefore only
-/// affects runs started after it returns. A run already in progress keeps
-/// executing against the version it started with, even if `reload()` is
-/// called mid-run — this is what makes `reload()` safe to call at any time,
-/// with no run-tracking or cancellation logic needed.
+/// `current()` clones the `Arc` under a read lock; the lock is never held
+/// across an `.await`. A run takes one `current()` snapshot at its start and
+/// keeps it for its whole duration, so `reload()` only affects runs that start
+/// after it returns and is safe to call at any time.
 pub struct Reloadable<T>(RwLock<Arc<T>>);
 
 impl<T> Reloadable<T> {
@@ -331,15 +339,11 @@ impl<T> Reloadable<T> {
         Self(RwLock::new(Arc::new(value)))
     }
 
-    /// Snapshot for one command call or one workflow run. Cheap: the read
-    /// lock is held only long enough to clone the `Arc` pointer.
+    /// Snapshot for one command call or one workflow run.
     ///
-    /// Recovers from a poisoned lock instead of propagating the panic: the
-    /// critical section here is a single pointer clone/assignment with no
-    /// partially-mutated state to distrust, so treating a poison as fatal
-    /// would only mean one unrelated panic elsewhere permanently breaks
-    /// every later reload and every later run for the rest of the process's
-    /// life — worse than reading the value the poisoning writer left behind.
+    /// Recovers from a poisoned lock: the guarded section is a single pointer
+    /// clone or assignment, so there is no half-updated state to distrust, and
+    /// propagating the poison would break every later run.
     pub fn current(&self) -> Arc<T> {
         let guard = self.0.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         Arc::clone(&guard)
@@ -518,6 +522,25 @@ mod tests {
         let result = reg.register_plugin(Arc::new(StubNode("shared_id")));
         assert_eq!(result, Ok(false));
         assert!(reg.contains("shared_id"));
+    }
+
+    #[test]
+    fn register_plugin_on_an_unsealed_registry_keeps_the_existing_node() {
+        let mut reg = NodeRegistry::new();
+        let builtin: Arc<dyn Node> = Arc::new(StubNode("shell_exec"));
+        reg.register(Arc::clone(&builtin));
+
+        let result = reg.register_plugin(Arc::new(StubNode("shell_exec")));
+
+        assert!(result.is_err());
+        assert!(Arc::ptr_eq(&reg.get("shell_exec").unwrap(), &builtin));
+    }
+
+    #[test]
+    fn register_plugin_on_an_unsealed_registry_does_not_protect_earlier_plugins() {
+        let mut reg = NodeRegistry::new();
+        assert_eq!(reg.register_plugin(Arc::new(StubNode("shared_id"))), Ok(true));
+        assert_eq!(reg.register_plugin(Arc::new(StubNode("shared_id"))), Ok(false));
     }
 
     #[test]

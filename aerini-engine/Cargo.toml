@@ -20,7 +20,7 @@ tokio-util  = { version = "0.7", features = ["rt"] }
 async-trait = "0.1.92"
 
 # Serde
-serde      = { version = "1.0", features = ["derive"] }
+serde      = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 
 # Graph
@@ -112,8 +112,9 @@ jsonschema = { version = "0.58", default-features = false }
 keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "tokio", "crypto-rust"] }
 
 # Database node: Postgres and MySQL. No default features, so the compile-time query macros (and
-# DATABASE_URL) are not needed; runtime-tokio-rustls matches reqwest's rustls choice.
-sqlx = { version = "0.8", default-features = false, features = ["postgres", "mysql", "runtime-tokio-rustls"] }
+# DATABASE_URL) are not needed; tls-rustls matches reqwest's rustls choice. mysql-rsa stays off on purpose:
+# it pulls in the rsa crate (RUSTSEC-2023-0071) just to send a MySQL password on a connection without TLS.
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "mysql", "runtime-tokio", "tls-rustls"] }
 
 # Redis node: plain redis:// only. No TLS feature is enabled, so rediss:// fails to connect. TLS needs
 # tokio-rustls-comp plus a process-wide rustls CryptoProvider, and this tree links both ring and aws-lc-rs.
@@ -142,11 +143,11 @@ aws-smithy-runtime-api = "1"
 #
 # Default features minus `cache`: it pulls in the zstd crates and nothing here configures a module
 # cache. Re-enable it once those crates have no open RUSTSEC advisories.
-wasmtime           = { version = "=50.0.4", default-features = false, features = [
+wasmtime           = { version = "=50.0.5", default-features = false, features = [
     "anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser",
 ] }
-wasmtime-wasi      = { version = "=50.0.4", features = ["p2", "p3"] }
-wasmtime-wasi-http = { version = "=50.0.4", features = ["p2", "p3"] }
+wasmtime-wasi      = { version = "=50.0.5", features = ["p2", "p3"] }
+wasmtime-wasi-http = { version = "=50.0.5", features = ["p2", "p3"] }
 
 # plugin_http.rs needs these directly. They are declared the way
 # wasmtime-wasi-http declares them (ring, no default features), so no
