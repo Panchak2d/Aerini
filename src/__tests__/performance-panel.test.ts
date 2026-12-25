@@ -57,7 +57,8 @@ describe("buildGraphSvg", () => {
       [{ at_ms: 0, bytes: 0 }, { at_ms: 1000, bytes: 100 }],
       { peakBytes: 100, peakAtMs: 1000, baselineBytes: 0 },
     );
-    expect(svg).toContain("perf-graph-peak");
+    expect(svg).toContain(`cx="100.00%" cy="0.00%"`);
     expect(svg).toContain("perf-graph-baseline");
+    expect(svg).not.toContain("style="); // the app CSP drops style attributes
   });
 });

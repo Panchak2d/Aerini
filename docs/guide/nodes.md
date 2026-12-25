@@ -28,7 +28,7 @@ Run a workflow yourself, by pressing Run in the app or calling the server API. N
 
 | Field | Label | Notes |
 |---|---|---|
-| `mock_payload` | Mock Payload | Optional. A JSON string injected as the trigger's output when you run manually, useful for testing a workflow that expects webhook-shaped data without needing a real webhook call. |
+| `mock_payload` | Mock Payload | Optional. JSON text this node outputs on every run of the workflow, however the run was started; useful for testing a workflow that expects webhook-shaped data. An object's keys become the output's fields; an array, number or string is the whole output. Text that is not valid JSON comes out as `payload` and the run log says so. A value that is not text fails with `INVALID_MOCK_PAYLOAD`. Blank outputs `triggered` and `timestamp`. |
 
 **Ports:** no input. Output: Start.
 
@@ -204,6 +204,8 @@ Read, write, or delete a file at a path on the host machine.
 
 On a server with `--file-sandbox-dir`, every path must stay inside that directory: a symlink is followed only when its target is inside too, a link that points nowhere is refused, and `delete` on a symlink removes the link, not its target. The check runs before the file is opened, so it does not stop another process that can create files inside the directory from swapping a folder for a symlink in between. Save to Folder and the SQLite option of Database use the same check and have the same limit.
 
+**Gotcha:** File is not a "dangerous" node, so it runs without a confirmation dialog. Without a sandbox directory it can reach every path your user account can, including shell start-up files and autostart entries. Check the File nodes of a workflow you did not write before running it.
+
 ### Save to Folder
 
 Save one or more files to a folder on disk, optionally split across subfolders.
@@ -219,7 +221,7 @@ Save one or more files to a folder on disk, optionally split across subfolders.
 
 **Output:** `saved`, `count`, `folder`, `skipped` (files not written because `overwrite` was off and a same-named file existed), `errors`.
 
-Files whose names collide within one run are kept apart as `name.ext`, `name_2.ext`, `name_3.ext` (names compare without regard to case), so a later file never silently replaces an earlier one; a file with no name is saved as `file.bin`. `data` may be a `data:` URI and may contain line breaks. If no file is written and none is skipped, the node fails with `SAVE_FAILED`; a run where some files fail still succeeds and lists them in `errors`. With `--file-sandbox-dir`, the folder and every subfolder must resolve inside the sandbox.
+Files whose names collide within one run are kept apart as `name.ext`, `name_2.ext`, `name_3.ext` (names compare without regard to case), so a later file never silently replaces an earlier one; a file with no name is saved as `file.bin`. `data` may be a `data:` URI and may contain line breaks. If no file is written and none is skipped, the node fails with `SAVE_FAILED`; a run where some files fail still succeeds and lists them in `errors`. With `--file-sandbox-dir`, the folder and every subfolder must resolve inside the sandbox. Without it the node writes wherever your user account can, with no confirmation dialog, so check the destination in a workflow you did not write.
 
 ### S3 Storage
 
@@ -716,8 +718,8 @@ Run a downstream branch once for each item in a list, then continue with the col
 |---|---|---|
 | `array_field` | Array Field | Required. Dot-path to the array to iterate, e.g. `items` or `response.results` (a number indexes into an array, e.g. `pages.0.items`). |
 | `source_node` | Source Node | Required. Which upstream node's output to read Array Field from. |
-| `item_var` | Item Variable | Variable name for the current item. Default `item`. |
-| `index_var` | Index Variable | Variable name for the current index. Default `index`. |
+| `item_var` | Item Variable | Variable name for the current item. Blank means `item`. A value that is not text fails with `INVALID_VAR_NAME`. |
+| `index_var` | Index Variable | Variable name for the current index. Blank means `index`. A value that is not text fails with `INVALID_VAR_NAME`. |
 | `max_iterations` | Max Iterations | Stop after this many items instead of the full array. Blank or 0 means no limit. Can only lower the effective bound, a value larger than the array (or larger than the hard 10,000-item cap) has no extra effect. |
 | `stop_when` | Stop When | Optional. Checked before every item, including the first. When it resolves to true the loop stops and continues from Done. Empty, `false` (any case), `0` and `null` count as false; anything else is true. A reference to a node that has not run yet is empty, so the first item always runs; from the second item on it can read what the body produced for the previous one, e.g. `{{Agent.output.finished}}` or `{{$vars.stop}}`. Blank means no check. It can only shorten the loop: Max Iterations and the length of the array still end it too, whichever comes first. |
 
@@ -725,7 +727,7 @@ Run a downstream branch once for each item in a list, then continue with the col
 
 **Output:** `items`, `total`, `item`, `index`, `all_results`, `done`, and on the Done output `stopped_early` and `stop_reason`. On the Done output, `items` holds only the items that ran: when Max Iterations or Stop When stops the loop early it is cut to `total`, not the full array, and `total` counts the items that ran. `stopped_early` is true only when Stop When ended the loop, and `stop_reason` is then `stop_when`; in every other case `stopped_early` is false and `stop_reason` is null, including when Max Iterations ended it.
 
-**Gotcha:** 10,000 items is a hard cap regardless of Max Iterations. Item Variable and Index Variable can't be set to one of the node's own reserved output keys (`total`, `item`, `index`, `all_results`, `done`, and a couple of internal loop-control keys), and the two can't be set to the same name as each other, both fail the node at config time rather than silently corrupting the loop. A Loop can't sit inside another Loop's body: the run fails with a message naming both nodes (before this, the inner Loop quietly processed only its first item); put the inner Loop in a separate workflow or flatten the data first. A disabled inner Loop is ignored. Stop When set to something that is not text or true/false (a list or an object) fails the node with `INVALID_STOP_WHEN`. `all_results` is capped at 256 MB once serialized, and the Loop fails past that, so return only the fields you need from the body.
+**Gotcha:** 10,000 items is a hard cap regardless of Max Iterations. Item Variable and Index Variable can't be set to one of the node's own reserved output keys (`total`, `item`, `index`, `all_results`, `done`, a few internal loop-control keys, and `_variable_key` / `_variable_value`), and the two can't be set to the same name as each other, both fail the node at config time rather than silently corrupting the loop. A Loop can't sit inside another Loop's body: the run fails with a message naming both nodes (before this, the inner Loop quietly processed only its first item); put the inner Loop in a separate workflow or flatten the data first. A disabled inner Loop is ignored. Stop When set to something that is not text or true/false (a list or an object) fails the node with `INVALID_STOP_WHEN`. `all_results` is capped at 256 MB once serialized, and the Loop fails past that, so return only the fields you need from the body.
 
 ### Stop
 
@@ -743,7 +745,7 @@ Wait for every incoming branch that runs to finish, then continue as one executi
 
 | Field | Label | Notes |
 |---|---|---|
-| `mode` | Mode | `object` (combine inputs keyed by node ID) or `array` (values only, no keys). |
+| `mode` | Mode | `object` (combine inputs keyed by node ID, the default) or `array` (values only, no keys). Any other value fails with `INVALID_MODE`. |
 
 **Ports:** In → Out. In accepts any number of incoming connections, one per branch it's merging; every other node's input accepts only one, and a workflow that wires several sources into one fails before running. Route them through a Merge node instead.
 

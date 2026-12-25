@@ -30,3 +30,8 @@ export async function copyWithButtonFeedback(btn: HTMLElement, text: string): Pr
     delete btn.dataset.copyLabel;
   }, COPY_FEEDBACK_MS);
 }
+
+/** True while an input method is composing. Older WebKit reports the confirming key only as keyCode 229. */
+export function isImeKey(e: KeyboardEvent): boolean {
+  return e.isComposing || e.keyCode === 229;
+}

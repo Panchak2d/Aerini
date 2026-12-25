@@ -285,8 +285,9 @@ mod tests {
 
     #[test]
     fn a_guest_gets_the_full_budget_of_checks_and_is_ended_on_the_last() {
-        let mut left = PLUGIN_EPOCH_DEADLINE / STOP_CHECK_TICKS;
-        for _ in 1..left {
+        let budget = PLUGIN_EPOCH_DEADLINE / STOP_CHECK_TICKS;
+        let mut left = budget;
+        for _ in 1..budget {
             assert!(check_guest(&mut left, false).is_ok());
         }
         let e = check_guest(&mut left, false).err().expect("budget spent");

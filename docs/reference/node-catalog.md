@@ -174,7 +174,7 @@ Ports. In: none; Out: `output` (Start).
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `mock_payload` | string | No | Optional JSON payload to inject when running manually |
+| `mock_payload` | string | No | Optional JSON text this node outputs on every run of the workflow |
 
 ### Desktop Notification
 

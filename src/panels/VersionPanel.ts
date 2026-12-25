@@ -1,6 +1,6 @@
 import type { WorkflowManager } from "../workflow-manager";
 import { showConfirm } from "../confirm";
-import { escapeHtml as escHtml } from "../utils";
+import { escapeHtml as escHtml, isImeKey } from "../utils";
 import type { VersionRow } from "../ipc/workflow";
 import { showDiffPanel } from "./DiffPanel";
 
@@ -56,15 +56,10 @@ export async function showVersionPanel(
   const searchRow     = toolbar.querySelector<HTMLElement>(".version-search-row")!;
   const searchInput   = toolbar.querySelector<HTMLInputElement>(".version-search-input")!;
 
-  let versions: VersionRow[] = await wfManager.getVersions();
+  let versions: VersionRow[] = [];
 
-  // The most recent version (versions[0] — list_versions orders DESC) is
-  // "Current" exactly when the canvas has no unsaved changes: hasUnsaved
-  // already tracks divergence from the last full save, the same moment
-  // save_version() snapshots. Diffing serialized JSON instead isn't
-  // reliable here — CanvasSerializer restamps created_at/updated_at on
-  // every call, so two saves of identical content never come out byte-
-  // identical.
+  // Versions arrive newest first. Comparing JSON cannot replace hasUnsaved:
+  // serialize() restamps timestamps on every call.
   function isCurrent(index: number): boolean {
     return index === 0 && !wfManager.hasUnsaved;
   }
@@ -89,9 +84,6 @@ export async function showVersionPanel(
     const compareBtn = document.createElement("button");
     compareBtn.className = "version-compare-btn";
     compareBtn.textContent = "Compare";
-    // Diffs this version against the live canvas as it stands right now
-    // (not versions[0]/the last save) — unambiguous regardless of
-    // hasUnsaved, and needs no extra IPC round trip.
     compareBtn.addEventListener("click", async () => {
       compareBtn.disabled = true;
       const compareLabel = compareBtn.textContent;
@@ -195,6 +187,30 @@ export async function showVersionPanel(
 
   searchInput.addEventListener("input", () => applyFilter(searchInput.value));
 
+  function renderLoadError(err: unknown): void {
+    searchRow.classList.add("hidden");
+    body.innerHTML = `<div class="version-empty" role="alert">Couldn't load version history.<br>${escHtml(String(err))}<br></div>`;
+    const retry = document.createElement("button");
+    retry.className = "version-snapshot-btn";
+    retry.textContent = "Try again";
+    retry.addEventListener("click", () => {
+      body.innerHTML = `<div class="version-empty">Loading…</div>`;
+      void loadVersions();
+    });
+    body.firstElementChild!.appendChild(retry);
+  }
+
+  async function loadVersions(): Promise<boolean> {
+    try {
+      versions = await wfManager.getVersions();
+    } catch (e) {
+      renderLoadError(e);
+      return false;
+    }
+    renderList();
+    return true;
+  }
+
   async function handleSaveSnapshot(): Promise<void> {
     snapshotBtn.disabled = true;
     const snapshotLabel = snapshotBtn.textContent;
@@ -205,14 +221,11 @@ export async function showVersionPanel(
         toast("Save the workflow before adding a named snapshot.", "error");
         return;
       }
-      const before = versions.length;
-      versions = await wfManager.getVersions();
       snapshotInput.value = "";
-      renderList();
-      toast(
-        versions.length > before ? "✓ Snapshot saved" : "No changes since the last snapshot",
-        versions.length > before ? "success" : "info",
-      );
+      // The list is capped, so a new snapshot shows as a new first entry, not a longer list.
+      const newest = versions[0]?.id;
+      if (!(await loadVersions()) || versions[0]?.id !== newest) toast("✓ Snapshot saved", "success");
+      else toast("No changes since the last snapshot", "info");
     } catch (e) {
       toast(`Snapshot failed: ${e}`, "error");
     } finally {
@@ -221,7 +234,7 @@ export async function showVersionPanel(
     }
   }
   snapshotBtn.addEventListener("click", handleSaveSnapshot);
-  snapshotInput.addEventListener("keydown", e => { if (e.key === "Enter") handleSaveSnapshot(); });
+  snapshotInput.addEventListener("keydown", e => { if (e.key === "Enter" && !isImeKey(e)) handleSaveSnapshot(); });
 
-  renderList();
+  await loadVersions();
 }

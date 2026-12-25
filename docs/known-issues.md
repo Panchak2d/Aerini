@@ -45,6 +45,10 @@ Aerini checks that a database host is allowed before connecting. With `ssl-mode=
 
 A workflow chooses which saved credential a node uses and which address the node calls. Importing a workflow that references a credential ID you also have, for example `openai_prod`, uses your key with whatever URL that workflow sets. On `aerini-server` in `api` mode, a token with write access can create a workflow that uses any credential ID the server knows. A credential can fill only a node's credential fields, so it can no longer be written into a URL or headers field, but nothing yet limits the hosts a credential may be sent to. Read the URL fields of a workflow you did not write before running it, and give server tokens only the access they need.
 
+## The bundled SQLite has open full-text search and R-Tree advisories
+
+Aerini builds in SQLite 3.54.1. Advisories published in December 2026 report memory-safety and crash bugs in SQLite's full-text search (FTS3, FTS5) and R-Tree features, all of which this build includes. Some are fixed in SQLite 3.55.0, which Aerini can't use yet because its connection pool library doesn't support the matching driver release. Others, including CVE-2026-154739, also affect 3.55.0. They need a crafted database file or crafted SQL, so point the SQLite Database node only at database files you trust, and read the SQL in a workflow you did not write before running it.
+
 ## Linux on arm64 has not been tested
 
 The Linux builds are verified on x86-64 only. Aerini may run on arm64 Linux, but no one has run it there, so a build or runtime problem specific to that platform is possible.

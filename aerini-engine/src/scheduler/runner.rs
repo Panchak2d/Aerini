@@ -80,15 +80,9 @@ impl Drop for RunCancelGuard {
     }
 }
 
-/// Tracks spawned per-connection webhook tasks and aborts every still-tracked
-/// one when dropped. Used so a hard abort of the owning job's own top-level
-/// task (stop_job/stop_all, or drain_all's timeout fallback to stop_all())
-/// cascades to any in-flight connection handler — a bare `tokio::spawn`
-/// would leave those as independent sibling tasks that survive the abort.
-///
-/// On a *graceful* exit (the webhook loop's `shutting_down` check), call
-/// `detach_all` first: drain_all's own contract is to let in-flight runs
-/// finish, not cut them off, so that path must not trigger this Drop.
+/// Aborts every tracked per-connection webhook task when dropped, so a hard stop of the
+/// job reaches in-flight connections. A graceful exit calls `detach_all` first to let
+/// them finish.
 struct AbortOnDropTasks(Vec<tokio::task::JoinHandle<()>>);
 
 impl AbortOnDropTasks {
@@ -123,20 +117,8 @@ impl Drop for AbortOnDropTasks {
     }
 }
 
-/// Aborts a single wrapped task if dropped before it finishes — the
-/// single-handle counterpart to [`AbortOnDropTasks`] above, used by
-/// [`fire_once_with_vars`]'s panic-isolation wrapper (see its own doc
-/// comment) to preserve `stop_job`/`stop_all`'s documented "immediate hard
-/// abort, even mid-run" contract (see `SchedulerDaemon::drain_all`'s doc
-/// comment) across the extra task boundary that wrapper introduces.
-///
-/// Without this guard, aborting the *outer* job task while a run is
-/// in-flight would only drop the `JoinHandle` this struct wraps — which,
-/// per tokio's own docs, detaches the task rather than stopping it,
-/// leaving the in-flight run to keep executing, untracked, in the
-/// background. Aborting an already-finished task's handle is a documented
-/// no-op, so this guard's normal (non-cancelled) drop at the end of
-/// `fire_once_with_vars` is harmless.
+/// Aborts its task when dropped, so aborting a job task also stops the work it spawned
+/// (dropping a bare `JoinHandle` only detaches).
 struct AbortOnDropSingle(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDropSingle {
@@ -643,37 +625,8 @@ async fn fire_once(
     ).await;
 }
 
-/// Runs a single scheduled/webhook-triggered execution **isolated in its
-/// own tokio task**, so a panic anywhere inside it — a bad node input, an
-/// unexpected output shape, any of the engine's numerous `.unwrap()` call
-/// sites reachable from a node's `execute()` (the `Node` trait's own
-/// contract says "never panic", but nothing enforces that against
-/// unexpected input) — cannot unwind past this function and kill whichever
-/// task called it.
-///
-/// Every call site in this file (`Interval`/`Cron`/`Once`'s trigger loops
-/// in `run_job_loop`, and `Webhook`'s per-connection task) calls this
-/// function inline, `.await`-ed directly. If [`fire_once_with_vars_inner`]'s
-/// body ran inline here instead of inside a spawned task, a panic inside it
-/// would propagate straight through that `.await`: for `Interval`/`Cron`,
-/// that would unwind the job's single long-lived scheduling task, silently
-/// and permanently ending the schedule, and leave `jobs_map`'s cleanup
-/// (`scheduler/mod.rs`'s post-`run_job_loop` `.remove(&wf_id)`) unreached —
-/// so a subsequent `start_job` attempt would return `AlreadyRunning`
-/// forever.
-/// 
-/// a *spawned* task's panic is isolated to that task alone — "the panic is
-/// forwarded to the task's `JoinHandle` and all spawned tasks continue
-/// running normally." Spawning the real work here and `.await`-ing its
-/// `JoinHandle` (through [`AbortOnDropSingle`], which preserves
-/// `stop_job`/`stop_all`'s hard-abort contract — see that struct's doc
-/// comment) is what claims that isolation for this function's own caller.
-///
-/// On a panic, records the run as a failure through the exact same
-/// `scheduler_update_run_async`/`emit_error_async` path a normal `Err`
-/// from `executor.run()` already takes below — a panicked run is visible
-/// to the operator exactly like any other failed run, not silently
-/// dropped.
+/// Runs in its own task so a panic (a node breaking the `Node` contract) is recorded as
+/// a failed run instead of unwinding the job loop and silently ending the schedule.
 #[allow(clippy::too_many_arguments)]
 async fn fire_once_with_vars(
     workflow_id:          &str,
@@ -813,48 +766,26 @@ async fn fire_once_with_vars_inner(
         }
     };
 
-    // This function is only ever called from the TriggerKind::Webhook arm above,
-    // so the entry node (no incoming edge) is the Webhook node that's already
-    // holding the listener for this run. Hand it the parsed request via this
-    // reserved key instead of letting WebhookNode::execute() bind the port a
-    // second time — that always fails (PORT_IN_USE / address-in-use).
-    //
-    // Matched by node_id (not port/path): port/path captured at job-start can
-    // go stale against a live-edited workflow, and a user-supplied
-    // `port_override` (start_job) means the bound port can legitimately differ
-    // from the node's own stored config. node_id is read fresh from this exact
-    // `workflow` — the same one about to be executed — so there's no staleness
-    // window. A second, unrelated Webhook node elsewhere in the graph has a
-    // different node_id and is unaffected; it still binds and waits normally.
+    // The job's listener already holds a Webhook entry node's port, so hand that node the
+    // request instead of letting it bind again and fail with PORT_IN_USE. Matched by node
+    // id because the node's stored port and path can differ from the listener's.
     let mut vars = vars;
-    {
-        let has_incoming: std::collections::HashSet<&str> =
-            workflow.edges.iter().map(|e| e.to_node.as_str()).collect();
-        if let Some(entry) = workflow.nodes.iter().find(|n| !has_incoming.contains(n.id.as_str())) {
-            let body_value = vars.get("body").cloned().unwrap_or(Value::Null);
-            let files = crate::nodes::webhook::files_from_body(&body_value);
-            let mut payload = serde_json::json!({
-                "body":    body_value,
-                "headers": vars.get("headers").cloned().unwrap_or(Value::Null),
-                "method":  vars.get("method").cloned().unwrap_or(Value::Null),
-                "path":    vars.get("path").cloned().unwrap_or(Value::Null),
-            });
-            if let Some(files) = files {
-                payload["files"] = Value::Array(files);
-            }
-            let reserved_value = serde_json::json!({
-                "node_id": entry.id,
-                "payload": payload
-            });
-            vars.insert(
-                crate::nodes::webhook::WEBHOOK_TRIGGER_PAYLOAD_KEY.to_string(),
-                reserved_value,
-            );
+    if let Some(entry) = super::entry_node(&workflow) {
+        let body_value = vars.get("body").cloned().unwrap_or(Value::Null);
+        let files = crate::nodes::webhook::files_from_body(&body_value);
+        let mut payload = serde_json::json!({
+            "body":    body_value,
+            "headers": vars.get("headers").cloned().unwrap_or(Value::Null),
+            "method":  vars.get("method").cloned().unwrap_or(Value::Null),
+            "path":    vars.get("path").cloned().unwrap_or(Value::Null),
+        });
+        if let Some(files) = files {
+            payload["files"] = Value::Array(files);
         }
-        // No entry node found: leave `vars` untouched. WebhookNode::execute()
-        // will then find no matching reserved key and fall through to its
-        // normal bind-and-wait path, which fails clearly (PORT_IN_USE) rather
-        // than silently.
+        vars.insert(
+            crate::nodes::webhook::WEBHOOK_TRIGGER_PAYLOAD_KEY.to_string(),
+            serde_json::json!({ "node_id": entry.id, "payload": payload }),
+        );
     }
 
     let mut executor = WorkflowExecutor::new(Arc::clone(registry), Arc::clone(cred_store))
@@ -935,31 +866,10 @@ async fn fire_once_with_vars_inner(
 
 // ── Blocking-DB-call helpers ─────────────────────────────────────────
 //
-// `SchedulerDb` is a synchronous trait — `WorkflowDb` backs it with a
-// blocking `r2d2`/`rusqlite` connection pool, with no async-aware
-// equivalent. Calling any of its methods directly inside an `async fn` runs
-// the pool checkout + query inline on whichever tokio worker thread is
-// executing that task. `emit_waiting`/`emit_error`/`emit_done` and
-// `update_next_run` below are shared between genuinely-synchronous callers
-// (`scheduler/mod.rs`'s `start`/`replay_state`/`arm_job_internal` — see
-// `SchedulerDaemon::start`'s own doc comment for why those stay sync) and
-// this file's `run_job_loop`/`fire_once_with_vars`, which are `async fn`s
-// invoked on every scheduler tick and every webhook fire — a much higher
-// frequency than the sync, once-per-arm call sites.
-//
-// Rather than make the shared functions themselves `async` (which would
-// force every sync caller in `scheduler/mod.rs` to become `async` too — a
-// public-API change), each keeps its existing
-// synchronous form, backed by a shared pure `*_event` builder, and gets a
-// thin `*_async` sibling that offloads only the blocking DB read/write to
-// `tokio::task::spawn_blocking` before building the same event payload.
-// `run_job_loop`/`fire_once_with_vars` use the `*_async` siblings
-// exclusively; `scheduler/mod.rs` is unaffected and untouched.
+// `SchedulerDb` is synchronous and backed by a blocking pool. Each `*_async` helper
+// offloads the DB call with `spawn_blocking`; the sync forms serve `scheduler/mod.rs`.
 
-/// Fetches a `ScheduledJobRow` on the blocking thread pool instead of
-/// inline on the async reactor. A `spawn_blocking` panic (or, in principle,
-/// cancellation) degrades to `None`, matching every existing call site's
-/// own `.ok().flatten()` — a DB error here was always treated as "no row."
+/// A DB error or a `spawn_blocking` panic reads as "no row".
 async fn scheduler_get_async(
     db:          &Arc<dyn SchedulerDb>,
     workflow_id: &str,
@@ -971,8 +881,7 @@ async fn scheduler_get_async(
         .unwrap_or(None)
 }
 
-/// `db.scheduler_set_status`, offloaded. Errors are discarded, matching
-/// every pre-existing call site's own `.ok()`.
+/// `db.scheduler_set_status`, offloaded. Errors are discarded.
 async fn scheduler_set_status_async(db: &Arc<dyn SchedulerDb>, workflow_id: &str, status: &str) {
     let db          = Arc::clone(db);
     let workflow_id = workflow_id.to_string();
@@ -980,8 +889,7 @@ async fn scheduler_set_status_async(db: &Arc<dyn SchedulerDb>, workflow_id: &str
     let _ = tokio::task::spawn_blocking(move || db.scheduler_set_status(&workflow_id, &status)).await;
 }
 
-/// `db.scheduler_update_run`, offloaded. `next_run_at` is always `None` at
-/// both call sites in this file, matching pre-existing behavior exactly.
+/// `db.scheduler_update_run`, offloaded.
 async fn scheduler_update_run_async(
     db:          &Arc<dyn SchedulerDb>,
     workflow_id: &str,
@@ -1114,12 +1022,6 @@ fn done_event(workflow_id: &str, row: Option<ScheduledJobRow>) -> SchedulerStatu
     }
 }
 
-// Note: no synchronous `emit_done` — unlike `emit_waiting`/`emit_error`,
-// nothing in `scheduler/mod.rs` ever called it (grep-confirmed); its only
-// pre-existing call site was this file's own (now-async) `run_job_loop`.
-// Keeping an unused sync sibling around would be dead code.
-
-/// Async — see the module note above. No sync sibling; see the note below.
 async fn emit_done_async(
     event_sink:  &Arc<dyn EventSink>,
     db:          &Arc<dyn SchedulerDb>,
@@ -1737,7 +1639,7 @@ mod integration_tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         // A little extra time for a wrongly-not-deduped second run to also
-        // land, so a regression shows up as run_count == 2, not a flaky pass.
+        // land, so a duplicate shows up as run_count == 2, not a flaky pass.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         run_count = {
             let events = sink.0.lock().expect("CapturingSink mutex poisoned");
@@ -2053,7 +1955,7 @@ mod integration_tests {
         );
     }
 
-    /// Edge case / regression guard: the *default* scheduler config
+    /// The *default* scheduler config
     /// (`caller_is_admin` unset, matching every `aerini-server` call site)
     /// must still reject the identical workflow — this must not
     /// accidentally widen the gate for anyone who doesn't opt in.
@@ -2100,10 +2002,10 @@ mod integration_tests {
         );
     }
 
-    // ── Regression tests ─────────────────
+    // ── Panic isolation ──────────────────
 
     /// Deliberately panics on every `execute()` call — used only by the two
-    /// panic-isolation regression tests below. Violates the `Node` trait's
+    /// panic-isolation tests below. Violates the `Node` trait's
     /// own "never panic" contract on purpose, standing in for one of the
     /// engine's many production `.unwrap()`/`.expect()` call sites failing
     /// against unexpected input.
@@ -2122,7 +2024,7 @@ mod integration_tests {
     }
 
     /// `Schedule -> PanicNode`. `schedule_config` is supplied by the caller
-    /// so both regression tests below (`Once` and `Interval` triggers) can
+    /// so both tests below (`Once` and `Interval` triggers) can
     /// share this one workflow shape.
     fn panic_node_workflow(wf_id: &str, schedule_config: Value) -> Workflow {
         let mut wf = Workflow::new(wf_id, "Panic Isolation Repro");
@@ -2229,12 +2131,8 @@ mod integration_tests {
         );
     }
 
-    /// Case 2: an `Interval` job whose only node panics on
-    /// every run must keep scheduling and firing subsequent runs — not die
-    /// after the first panic and silently, permanently stop: the schedule
-    /// must not stop with zero operator-visible signal, and the job must
-    /// not get stuck `AlreadyRunning` forever with `jobs_map`'s cleanup
-    /// line unreached.
+    /// An `Interval` job whose only node panics on every run must keep firing
+    /// and must not get stuck `AlreadyRunning`.
     ///
     /// Budgeted for the enforced 10s minimum interval (`extract_trigger`,
     /// `scheduler/mod.rs`'s `secs.max(10)`) plus slack. This test takes
@@ -2288,11 +2186,7 @@ mod integration_tests {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
 
-        // stop_job succeeding here alone doesn't prove the schedule survived
-        // a panic: a panic that never reaches jobs_map's cleanup line would
-        // still leave the job registered, so stop_job could succeed either
-        // way. The running_count assertion below is what actually proves
-        // the loop kept going, not this call.
+        // The running_count assertion, not this call, proves the loop survived.
         daemon.stop_job(&wf.id).ok();
         cleanup_db(&db_path);
         let _ = std::fs::remove_dir_all(&data_dir);

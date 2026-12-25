@@ -67,11 +67,11 @@ describe("getVersions", () => {
     expect(ipcMocks.listVersions).toHaveBeenCalledWith("wf-1");
   });
 
-  it("returns [] instead of throwing when listVersions rejects", async () => {
+  it("rejects when listVersions rejects, so a failed read is not shown as an empty history", async () => {
     setTauri(true);
     ipcMocks.listVersions.mockRejectedValue(new Error("db error"));
     const { mgr } = makeManager();
-    await expect(mgr.getVersions()).resolves.toEqual([]);
+    await expect(mgr.getVersions()).rejects.toThrow("db error");
   });
 });
 

@@ -1,8 +1,6 @@
 import {
   listWorkflows,
   stopScheduledWorkflow,
-  startScheduledWorkflow,
-  parseSchedulerError,
   type WorkflowSummary,
 } from "../ipc/workflow";
 import { getBgJobs } from "../run-manager";
@@ -13,6 +11,7 @@ import { getRecentPerformance } from "../ipc/performance";
 import { summarizeMemory, formatBytes, type MemSummary } from "../mem-summary";
 import { isTauri } from "../utils";
 import { showConfirm } from "../confirm";
+import { startWithPortFallback, describeSchedulerError } from "../scheduler-actions";
 import {
   getStartAllTargets,
   getStopAllTargets,
@@ -25,10 +24,7 @@ import {
 } from "../monitor-helpers";
 
 const POLL_MS = 1000;
-// listWorkflows() is a real IPC round-trip; getBgJobs() just reads an
-// in-memory map. Only re-fetch the workflow list every Nth tick so an open
-// Monitor tab doesn't hit the backend once a second for data that rarely
-// changes.
+// listWorkflows() is an IPC round-trip for data that rarely changes.
 const WORKFLOW_REFRESH_EVERY = 5;
 
 const FILTER_OPTIONS = [
@@ -53,25 +49,22 @@ let _mounted = false;
 let _pollTimer: ReturnType<typeof setInterval> | null = null;
 let _tick = 0;
 let _idleWorkflows: WorkflowSummary[] = [];
+let _listFailed = false;
 let _filterStatus = "all";
 let _filterQuery = "";
 let _lastSignature = "";
 
 const _rowEls = new Map<string, { durationEl: HTMLElement; memEl: HTMLElement }>();
 const _countdownIntervals = new Map<string, ReturnType<typeof setInterval>>();
-const _lastKnownBytes = new Map<string, number>();
-const _fetchingBytes = new Set<string>();
+// Last finished run's memory per row. `stamp` changes when the job does, `bytes` is null while unknown.
+const _memCache = new Map<string, { stamp: string; bytes: number | null }>();
 const _overviewRowEls = new Map<string, { row: HTMLElement; countEl: HTMLElement }>();
 let _resourceEls: { memory: HTMLElement; peak: HTMLElement; workflowMem: HTMLElement; active: HTMLElement } | null = null;
 
-// Peak process memory — module scope so it survives Monitor open/close
-// (unmountMonitorPanel() below deliberately never resets this); the only
-// way to clear it is the "Reset Peak" control in the Resources sidebar.
+// Survives Monitor close/reopen; only the Reset control clears it.
 let _peakProcessBytes: number | null = null;
 
-// Set once by app.ts after WorkflowManager is constructed (mountMonitorPanel()
-// can run before that, on startup, if the last-used zone was Monitor) — same
-// late-injection pattern as canvas/node-registry.ts's registerNodeDescriptors().
+// Injected late: the panel can mount on startup before WorkflowManager exists.
 let _wfManager: WorkflowManager | null = null;
 export function setMonitorWfManager(wfManager: WorkflowManager): void {
   _wfManager = wfManager;
@@ -111,6 +104,7 @@ export function unmountMonitorPanel(): void {
   }
   clearCountdowns();
   _rowEls.clear();
+  _memCache.clear();
   _overviewRowEls.clear();
   _resourceEls = null;
   _lastSignature = "";
@@ -144,6 +138,7 @@ function buildShell(area: HTMLElement): void {
       </div>
     </div>
     <div class="monitor-canvas-card" id="monitor-canvas-card"></div>
+    <div class="monitor-empty hidden" id="monitor-list-error" role="status">Couldn't load saved workflows. Retrying…</div>
     <div id="monitor-list"></div>
   `;
   bindHeaderActions();
@@ -241,40 +236,6 @@ function bindZoneControls(): void {
 }
 
 // ── Header: Start All / Stop All ────────────────────────────────────────
-
-const MAX_START_ATTEMPTS = 10;
-
-/**
- * Retries on the next port up when the configured one is already bound —
- * mirrors the fallback ChatPanel's own Start button already applies
- * (`startOnFreePort`). Without this, two workflows sharing a default port
- * left whichever one lost the race never actually running: this row (or
- * Start All) showed a normal-looking failure toast, but that workflow's
- * Chat panel then correctly — if confusingly — kept its input disabled,
- * since the backend genuinely never bound it.
- *
- * Unlike `startOnFreePort`, doesn't need to know the workflow's own
- * configured port up front — `port_conflict`'s own `port` field already
- * echoes back whatever was just tried, so each retry just adds one to it.
- *
- * Returns the original busy port if a fallback was needed, else `null`.
- */
-export async function startWithPortFallback(id: string): Promise<number | null> {
-  let portOverride: number | undefined;
-  let busyPort: number | null = null;
-  for (let i = 0; i < MAX_START_ATTEMPTS; i++) {
-    try {
-      await startScheduledWorkflow(id, portOverride);
-      return busyPort;
-    } catch (err) {
-      const parsed = parseSchedulerError(String(err));
-      if (parsed.error_kind !== "port_conflict" || i === MAX_START_ATTEMPTS - 1) throw err;
-      busyPort ??= parsed.port;
-      portOverride = parsed.port + 1;
-    }
-  }
-  return busyPort;
-}
 
 function bindHeaderActions(): void {
   const startBtn = document.getElementById("btn-monitor-start-all") as HTMLButtonElement | null;
@@ -405,9 +366,6 @@ function syncOverviewActiveState(): void {
   for (const [value, { row, countEl }] of _overviewRowEls) {
     const isActive = value === _filterStatus;
     row.classList.toggle("active", isActive);
-    // Reuse monitor.css's existing per-status color tokens directly rather
-    // than adding a new accent — "all" has no status-color equivalent, so
-    // it falls back to .monitor-overview-row.active's neutral highlight.
     countEl.className = "monitor-overview-count" + (isActive && value !== "all" ? ` monitor-status--${value}` : "");
   }
 }
@@ -438,9 +396,6 @@ function buildResourceRow(wrap: HTMLElement, label: string): HTMLElement {
   return valEl;
 }
 
-// Peak row needs its own builder (not buildResourceRow) for the "Reset
-// Peak" control — restores from the module-level peak on (re)build so a
-// remount doesn't blank a peak that's still tracked.
 function buildPeakResourceRow(wrap: HTMLElement): HTMLElement {
   const row = document.createElement("div");
   row.className = "monitor-resource-row";
@@ -478,15 +433,10 @@ function buildResourcesSidebar(): void {
   if (!wrap) return;
   wrap.innerHTML = "";
   _resourceEls = {
-    // Process-wide RSS (see ipc/memory.ts::getProcessMemory) — the
-    // process is always running while the app is open, so unlike
-    // workflowMem below this never flickers to "—" between runs.
+    // Process-wide RSS, so it never reads "—" between runs.
     memory: buildResourceRow(wrap, "Memory"),
     peak: buildPeakResourceRow(wrap),
-    // The per-run allocator total getMemoryBreakdown() already provided —
-    // kept, but labelled distinctly from process-wide "Memory" above so
-    // the two bytes figures (different metrics, different scopes) are
-    // never shown under one ambiguous "Memory" label.
+    // Per-run allocator total: a different metric from process memory.
     workflowMem: buildResourceRow(wrap, "Workflow Mem"),
     active: buildResourceRow(wrap, "Active Runs"),
   };
@@ -527,9 +477,11 @@ async function renderTickBody(isStale: () => boolean): Promise<void> {
   _peakProcessBytes = updatePeak(processBytes, _peakProcessBytes);
 
   if (_tick % WORKFLOW_REFRESH_EVERY === 0) {
-    const wfs = await listWorkflows().catch(() => [] as WorkflowSummary[]);
+    const wfs = await listWorkflows().catch(() => null);
     if (isStale()) return;
-    _idleWorkflows = wfs.filter(wf => !isWorkflowRunning(wf.id));
+    _listFailed = wfs === null;
+    if (wfs) _idleWorkflows = wfs.filter(wf => !isWorkflowRunning(wf.id));
+    document.getElementById("monitor-list-error")?.classList.toggle("hidden", !_listFailed);
   }
   _tick++;
 
@@ -544,10 +496,6 @@ async function renderTickBody(isStale: () => boolean): Promise<void> {
   const activeEl = document.getElementById("monitor-active-count");
   const summary = summarizeMemory(memData);
   const activeCount = jobs.filter(j => j.status === "running").length;
-  // Process-wide RSS for the header/sidebar "Memory" figure — see
-  // buildResourcesSidebar's "workflowMem" comment for the separate
-  // per-run allocator total. Never shows "—" between runs: this reading
-  // is never [] the way getMemoryBreakdown() is at idle.
   if (memTotalEl) memTotalEl.textContent = processBytes === null ? "—" : formatBytes(processBytes);
   if (activeEl) activeEl.textContent = String(activeCount);
   updateResources(processBytes, summary, activeCount);
@@ -595,9 +543,7 @@ function renderCanvasCard(): void {
     : `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>`;
   btn.addEventListener("click", (e) => {
     e.stopPropagation();
-    // Forwards to the toolbar's own Run/Stop button, which already owns the
-    // live RunManager instance bound to this canvas — re-deriving that
-    // binding here risks targeting the wrong run.
+    // The toolbar button owns the RunManager bound to this canvas.
     document.getElementById("btn-run-main")?.click();
   });
 
@@ -611,7 +557,7 @@ function renderList(rows: MonitorRow[], memData: RunBreakdown[]): void {
   const list = document.getElementById("monitor-list");
   if (!list) return;
 
-  const sig = rows.map(r => `${r.id}:${r.status}:${r.name}:${r.nextRunAt ?? ""}:${r.triggerType ?? ""}`).join("|");
+  const sig = rows.map(r => `${r.id}:${r.status}:${r.name}:${r.nextRunAt ?? ""}:${r.triggerType ?? ""}`).join("|") + `|${_listFailed}`;
   if (sig !== _lastSignature) {
     _lastSignature = sig;
     rebuildList(list, rows);
@@ -625,9 +571,11 @@ function rebuildList(list: HTMLElement, rows: MonitorRow[]): void {
   _rowEls.clear();
 
   if (!rows.length) {
+    const filtered = _filterStatus !== "all" || _filterQuery !== "";
+    if (_listFailed && !filtered) return; // the load error is already showing
     const empty = document.createElement("div");
     empty.className = "monitor-empty";
-    empty.textContent = _filterStatus !== "all" || _filterQuery
+    empty.textContent = filtered
       ? "No workflows match the filter."
       : "No workflows yet. Save or run one to see it here.";
     list.appendChild(empty);
@@ -713,7 +661,7 @@ async function handleStop(e: MouseEvent, row: MonitorRow, btn: HTMLButtonElement
   e.stopPropagation();
   btn.disabled = true;
   const label = btn.title;
-  btn.title = "Stopping…"; // reverted by rebuildList once the ~1s tick sees the status change; no separate state machine
+  btn.title = "Stopping…"; // the next rebuild restores it
   try {
     await stopScheduledWorkflow(row.id);
   } catch (err) {
@@ -727,7 +675,7 @@ async function handleStart(e: MouseEvent, row: MonitorRow, btn: HTMLButtonElemen
   e.stopPropagation();
   btn.disabled = true;
   const label = btn.title;
-  btn.title = "Starting…"; // reverted by rebuildList once the ~1s tick sees the status change
+  btn.title = "Starting…"; // the next rebuild restores it
   try {
     const busyPort = await startWithPortFallback(row.id);
     if (busyPort !== null) {
@@ -746,24 +694,9 @@ function handleOpen(row: MonitorRow): void {
     return;
   }
   const wfManager = _wfManager;
-  // Same navigation path the activity-bar tab click already uses: exits
-  // Monitor mode and returns Workflows-zone chrome via the existing click
-  // handler (sidebar-sections.ts) instead of calling monitor-mode.ts
-  // directly, so this can't duplicate or drift from that module's own
-  // return-navigation logic.
+  // The tab's own click handler exits Monitor mode and restores the Workflows zone.
   document.getElementById("tab-workflows")?.click();
   void wfManager.handleLoad(row.id);
-}
-
-function describeSchedulerError(err: unknown): string {
-  const parsed = parseSchedulerError(String(err));
-  switch (parsed.error_kind) {
-    case "not_schedulable":   return "no Schedule, Webhook, or trigger-plugin trigger on this workflow";
-    case "workflow_not_found": return "workflow was deleted";
-    case "already_running":   return "already running";
-    case "port_conflict":     return `port ${parsed.port} is in use by "${parsed.held_by_workflow_name}"`;
-    case "other":              return parsed.message;
-  }
 }
 
 function updateRowLiveFields(row: MonitorRow, memData: RunBreakdown[]): void {
@@ -772,25 +705,26 @@ function updateRowLiveFields(row: MonitorRow, memData: RunBreakdown[]): void {
 
   refs.durationEl.textContent = formatRowStatusCopy(row);
 
-  if (row.status === "running") {
-    const run = memData.find(r => r.workflow_id === row.id);
-    if (run) {
-      const bytes = run.live_bytes + run.nodes.reduce((s, n) => s + n.live_bytes, 0);
-      refs.memEl.textContent = formatBytes(bytes);
+  const run = memData.find(r => r.workflow_id === row.id);
+  if (run) {
+    _memCache.delete(row.id); // the cached figure belongs to an earlier run
+    if (row.status === "running") {
+      refs.memEl.textContent = formatBytes(run.live_bytes + run.nodes.reduce((s, n) => s + n.live_bytes, 0));
       return;
     }
   }
 
-  const cached = _lastKnownBytes.get(row.id);
-  if (cached !== undefined) {
-    refs.memEl.textContent = formatBytes(cached);
-  } else if (!_fetchingBytes.has(row.id)) {
-    _fetchingBytes.add(row.id);
+  const stamp = `${row.status}:${row.runCount ?? ""}:${row.finishedAt ?? ""}`;
+  let entry = _memCache.get(row.id);
+  if (entry?.stamp !== stamp) {
+    const fresh = { stamp, bytes: null as number | null };
+    _memCache.set(row.id, fresh);
+    entry = fresh;
     getRecentPerformance(row.id)
-      .then(report => { if (report) _lastKnownBytes.set(row.id, report.final_bytes); })
-      .catch(() => {})
-      .finally(() => _fetchingBytes.delete(row.id));
+      .then(report => { fresh.bytes = report?.final_bytes ?? null; })
+      .catch(() => { if (_memCache.get(row.id) === fresh) _memCache.delete(row.id); });
   }
+  refs.memEl.textContent = entry.bytes === null ? "—" : formatBytes(entry.bytes);
 }
 
 function clearCountdowns(): void {
@@ -805,8 +739,6 @@ function startCountdown(rowId: string, nextRunAt: string, el: HTMLElement): void
     el.textContent = formatNextRun(secsLeft);
   };
   update();
-  const previous = _countdownIntervals.get(rowId);
-  if (previous !== undefined) clearInterval(previous);
   const id = setInterval(() => {
     if (!document.getElementById("monitor-list")?.contains(el)) { clearInterval(id); return; }
     update();

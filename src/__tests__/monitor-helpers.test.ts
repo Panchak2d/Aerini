@@ -11,6 +11,7 @@ import {
   isEventTriggerType,
   triggerTypeFromKindJson,
   resolveNextRunAt,
+  collectRows,
 } from "../monitor-helpers";
 
 describe("monitor-helpers.formatDuration", () => {
@@ -185,5 +186,15 @@ describe("monitor-helpers.resolveNextRunAt", () => {
   });
   it("does not revive a stale value when a stopped job starts again", () => {
     expect(resolveNextRunAt(null, { status: "stopped", nextRunAt: "T1" }, "running")).toBeUndefined();
+  });
+});
+
+describe("monitor-helpers.collectRows", () => {
+  it("lists a workflow once when it has both a job and a saved entry", () => {
+    const rows = collectRows(
+      [{ id: "a", name: "A", status: "failed", startedAt: 0, runCount: 2 }],
+      [{ id: "a", name: "A" }, { id: "b", name: "B" }] as never,
+    );
+    expect(rows.map(r => [r.id, r.status])).toEqual([["a", "failed"], ["b", "idle"]]);
   });
 });

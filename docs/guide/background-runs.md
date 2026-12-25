@@ -29,7 +29,7 @@ From here, Aerini owns the loop. You can close the workflow, open a different on
 Once handed to the scheduler, a Schedule trigger's three modes behave like this:
 
 - **Interval**: waits the configured number of seconds, fires, waits again, forever. The 10-second floor is enforced by the engine itself, not just the field in the app, so there's no way to get a tighter loop than that even by editing the workflow file directly.
-- **Cron**: works out the next time your expression matches, waits until then, fires, and repeats.
+- **Cron**: works out the next time your expression matches, waits until then, fires, and repeats. An expression that can't be read, or that never matches a date, is refused when you click Schedule Run.
 - **Once**: waits until the configured time, fires exactly once, then marks itself done and doesn't fire again. If that time has already passed by the moment you click Schedule Run, it fires right away instead of failing, with a warning that the original time was missed.
 
 ## How Webhook behaves in the background

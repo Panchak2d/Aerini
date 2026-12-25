@@ -10,20 +10,14 @@
 //! | `Interval` | Sleep N seconds, run, repeat |
 //! | `Cron` | Parse expression, sleep until next boundary, run, repeat |
 //! | `Once` | Sleep until target UTC time, run once, mark done |
-//! | `Webhook` | Bind TCP port, wait for HTTP request, validate HMAC secret, run, re-arm |
-//! | `Manual` | Not schedulable; `start_scheduled_workflow` returns `NotSchedulable` |
-//!
-//! # Webhook security
-//!
-//! Secret comparison uses `subtle::ConstantTimeEq`. Do not replace with `==` — timing
-//! attacks are a real concern for network-accessible secrets.
+//! | `Webhook` | Bind TCP port, wait for an HTTP request, check its secret, run, re-arm |
+//! | `Plugin` | Run once per event from a trigger plugin |
+//! | `Manual` | Not schedulable; `start_job` returns `NotSchedulable` |
 //!
 //! # `SchedulerDb` trait
 //!
-//! The daemon persists job state through [`SchedulerDb`]. In the desktop app this is
-//! `WorkflowDb` (SQLite). In `aerini-server` single-workflow mode it is `MemSchedulerDb`
-//! (in-memory, no persistence). Both implement the same trait — the daemon is unaware
-//! of which backend it has.
+//! The daemon persists job state through [`SchedulerDb`]: `WorkflowDb` (SQLite) in the
+//! desktop app, `MemSchedulerDb` (in-memory) in `aerini-server` single-workflow mode.
 
 pub mod job;
 mod runner;
@@ -31,19 +25,27 @@ mod runner;
 pub use job::{ScheduledJobRow, SchedulerError, SchedulerStatusEvent, TriggerKind};
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use chrono::{DateTime, Utc};
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 
 use crate::executor::CredentialResolver;
-use crate::model::Workflow;
+use crate::model::{Workflow, WorkflowNode};
 use crate::node::{NodeRegistry, Reloadable};
 use crate::cron::next_cron_delay_secs;
 use crate::EventSink;
 
 use job::PortConflict;
+
+type JobMap = Arc<Mutex<HashMap<String, JoinHandle<()>>>>;
+type PortMap = Arc<Mutex<HashMap<u16, String>>>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub trait SchedulerDb: Send + Sync + 'static {
     fn scheduler_list_active(&self) -> Result<Vec<ScheduledJobRow>, String>;
@@ -73,35 +75,28 @@ pub trait SchedulerDb: Send + Sync + 'static {
 
 pub struct SchedulerDaemon {
     db:            Arc<dyn SchedulerDb>,
-    /// Re-resolved to the latest snapshot at the start of each fire (not just
-    /// once at arm-time) — see `Reloadable::current`'s doc comment — so an
-    /// always-on interval/cron job picks up a plugin reload on its very next
-    /// fire without needing to be re-armed, while a fire already in progress
-    /// keeps the snapshot it started with.
+    /// Snapshot is taken at the start of each fire, so a plugin reload reaches the next
+    /// fire without re-arming; a fire in progress keeps the one it started with.
     registry:      Arc<Reloadable<NodeRegistry>>,
     cred_store:    Arc<dyn CredentialResolver>,
     event_sink:    Arc<dyn EventSink>,
-    jobs:          Arc<Mutex<HashMap<String, Arc<tokio::task::JoinHandle<()>>>>>,
-    webhook_ports: Arc<Mutex<HashMap<u16, String>>>,
+    jobs:          JobMap,
+    webhook_ports: PortMap,
+    /// Serialises arming and stopping, so one workflow never gets two job loops and a
+    /// stop cannot slip between a start's status write and its job insert.
+    lifecycle:     Mutex<()>,
     exec_locks:    Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     env_allowlist:      Option<Arc<std::collections::HashSet<String>>>,
     shell_exec_disabled: bool,
     code_exec_disabled:  bool,
     database_exec_disabled: bool,
-    /// true = this daemon's runs are fully-trusted-operator
-    /// runs, unlocking node-level admin gates (e.g. `allow_raw_sql`). Set by
-    /// desktop (single-tenant by definition — see `src-tauri/src/lib.rs`'s
-    /// `SchedulerDaemon::new` call site); left `false` (default) on
-    /// `aerini-server`, where a scheduled/webhook run has no per-caller
-    /// token scope to derive trust from and must stay conservative. Mirrors
-    /// `WorkflowExecutor::with_caller_is_admin` — see that method's doc
-    /// comment for the full admin-gate rationale.
+    /// Unlocks admin-gated node options (e.g. `allow_raw_sql`). True only for a
+    /// single-tenant host; see `WorkflowExecutor::with_caller_is_admin`.
     caller_is_admin: bool,
     code_sandbox_enabled: bool,
     code_max_memory_mb:   Option<u64>,
     parallel_execution:   bool,
     max_concurrent_nodes: usize,
-    max_concurrent_runs:  usize,
     run_semaphore:        Arc<Semaphore>,
     server_max_duration_secs: Option<u64>,
     file_sandbox_dir: Option<Arc<std::path::PathBuf>>,
@@ -133,6 +128,7 @@ impl SchedulerDaemon {
             event_sink,
             jobs:          Arc::new(Mutex::new(HashMap::new())),
             webhook_ports: Arc::new(Mutex::new(HashMap::new())),
+            lifecycle:     Mutex::new(()),
             exec_locks:    Arc::new(Mutex::new(HashMap::new())),
             env_allowlist: None,
             shell_exec_disabled: false,
@@ -143,7 +139,6 @@ impl SchedulerDaemon {
             code_max_memory_mb:   None,
             parallel_execution:   false,
             max_concurrent_nodes: 8,
-            max_concurrent_runs:  DEFAULT_MAX_CONCURRENT_RUNS,
             run_semaphore:        Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_RUNS)),
             server_max_duration_secs: None,
             file_sandbox_dir: None,
@@ -179,10 +174,8 @@ impl SchedulerDaemon {
         self
     }
 
-    /// Grant admin-level node permissions (e.g. `allow_raw_sql`) to every
-    /// workflow run by this scheduler. Mirrors
-    /// `WorkflowExecutor::with_caller_is_admin` — only set `true` for a
-    /// single-tenant caller (desktop). Default: `false`.
+    /// Grant admin-level node permissions to every run. Only for a single-tenant host.
+    /// Default: `false`.
     pub fn with_caller_is_admin(mut self, is_admin: bool) -> Self {
         self.caller_is_admin = is_admin;
         self
@@ -217,8 +210,8 @@ impl SchedulerDaemon {
     /// Maximum simultaneous workflow runs across all jobs. Default: 16.
     /// When the ceiling is reached, new run attempts queue (await) rather than fail.
     pub fn with_max_concurrent_runs(mut self, limit: usize) -> Self {
-        let limit = limit.max(1);
-        self.max_concurrent_runs = limit;
+        // `Semaphore::new` panics above `MAX_PERMITS`.
+        let limit = limit.clamp(1, Semaphore::MAX_PERMITS);
         self.run_semaphore = Arc::new(Semaphore::new(limit));
         self
     }
@@ -281,7 +274,15 @@ impl SchedulerDaemon {
                 if let Some(next) = fresh_next {
                     runner::update_next_run(&self.db, &row.workflow_id, &next);
                 }
-                if let Err(e) = self.arm_job_internal(&row.workflow_id, None, false, rt) {
+                let armed = {
+                    let _lifecycle = lock(&self.lifecycle);
+                    if lock(&self.jobs).contains_key(&row.workflow_id) {
+                        Ok(())
+                    } else {
+                        self.arm_job_internal(&row.workflow_id, None, false, rt)
+                    }
+                };
+                if let Err(e) = armed {
                     runner::emit_error(&self.event_sink, &self.db, &row.workflow_id,
                                &format!("Failed to re-arm on startup: {:?}", e));
                 }
@@ -295,14 +296,7 @@ impl SchedulerDaemon {
                     }));
                 } else {
                     self.db.scheduler_clear_next_run(&row.workflow_id).ok();
-                    self.emit_status(
-                        &row.workflow_id,
-                        "stopped",
-                        row.run_count,
-                        row.last_run_at.clone(),
-                        None,
-                        None,
-                    );
+                    self.emit_stopped(&row.workflow_id, Some(&row));
                 }
             }
         }
@@ -314,7 +308,8 @@ impl SchedulerDaemon {
         port_override: Option<u16>,
         always_on:     Option<bool>,
     ) -> Result<(), SchedulerError> {
-        if self.jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(workflow_id) {
+        let _lifecycle = lock(&self.lifecycle);
+        if lock(&self.jobs).contains_key(workflow_id) {
             return Err(SchedulerError::AlreadyRunning);
         }
 
@@ -332,6 +327,12 @@ impl SchedulerDaemon {
             return Err(SchedulerError::NotSchedulable);
         }
 
+        // The job loop fires once before it first parses the expression.
+        if let TriggerKind::Cron { expr } = &trigger {
+            next_cron_delay_secs(expr, &Utc::now())
+                .map_err(|e| SchedulerError::Other { message: e })?;
+        }
+
         let trigger = match trigger {
             TriggerKind::Webhook { port, path, method, secret, dedup_window_secs, validate_timestamp } => {
                 let effective_port = port_override.unwrap_or(port);
@@ -342,52 +343,46 @@ impl SchedulerDaemon {
             other => other,
         };
 
-        let existing = self.db.scheduler_get(workflow_id).ok().flatten();
-        let existing_count = existing.as_ref().map(|r| r.run_count).unwrap_or(0);
-        // None = preserve existing DB value; only false when no prior row exists.
-        let effective_always_on = always_on.unwrap_or_else(|| {
-            existing.as_ref().map(|r| r.always_on).unwrap_or(false)
-        });
+        let existing = self.db.scheduler_get(workflow_id)
+            .map_err(|e| SchedulerError::Other { message: e })?;
 
         let row = ScheduledJobRow {
             workflow_id:   workflow_id.to_string(),
             workflow_name: workflow.name.clone(),
             trigger_kind:  serde_json::to_string(&trigger).unwrap_or_default(),
             status:        "active".to_string(),
-            always_on:     effective_always_on,
-            run_count:     existing_count,
-            last_run_at:   None,
+            // `None` keeps the stored flag.
+            always_on:     always_on.unwrap_or_else(|| existing.as_ref().is_some_and(|r| r.always_on)),
+            run_count:     existing.as_ref().map_or(0, |r| r.run_count),
+            last_run_at:   existing.as_ref().and_then(|r| r.last_run_at.clone()),
             next_run_at:   None,
             last_error:    None,
-            created_at:    Utc::now().to_rfc3339(),
+            created_at:    existing.map_or_else(|| Utc::now().to_rfc3339(), |r| r.created_at),
         };
         self.db.scheduler_upsert(&row)
             .map_err(|e| SchedulerError::Other { message: e })?;
 
         let armed = self.arm_job_internal(workflow_id, Some(trigger), true, &tokio::runtime::Handle::current());
         if armed.is_err() {
-            // arm_job_internal re-checks the same port (covers its other caller,
-            // start()'s launch-time re-arm) and can still fail here even though
-            // the checks above just passed — don't leave the row claiming
-            // "active" for a job that never actually armed.
+            // The port can be taken between the check above and the claim.
             let _ = self.db.scheduler_set_status(workflow_id, "stopped");
         }
         armed
     }
 
     pub fn stop_job(&self, workflow_id: &str) -> Result<(), String> {
-        if let Some(handle) = self.jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(workflow_id) {
-            handle.abort();
-        }
-        {
-            let mut ports = self.webhook_ports.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            ports.retain(|_, v| v != workflow_id);
-        }
-        self.db.scheduler_set_status(workflow_id, "stopped")?;
-        self.db.scheduler_clear_next_run(workflow_id).ok();
-        let run_count = self.db.scheduler_get(workflow_id)
-            .ok().flatten().map(|r| r.run_count).unwrap_or(0);
-        self.emit_status(workflow_id, "stopped", run_count, None, None, None);
+        let row = {
+            let _lifecycle = lock(&self.lifecycle);
+            let handle = lock(&self.jobs).remove(workflow_id);
+            if let Some(handle) = handle {
+                handle.abort();
+            }
+            lock(&self.webhook_ports).retain(|_, v| v != workflow_id);
+            self.db.scheduler_set_status(workflow_id, "stopped")?;
+            self.db.scheduler_clear_next_run(workflow_id).ok();
+            self.db.scheduler_get(workflow_id).ok().flatten()
+        };
+        self.emit_stopped(workflow_id, row.as_ref());
         Ok(())
     }
 
@@ -411,21 +406,13 @@ impl SchedulerDaemon {
     }
 
     pub fn stop_all(&self) {
-        let workflow_ids: Vec<String> = {
-            let mut jobs = self.jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let ids: Vec<String> = jobs.keys().cloned().collect();
-            for (_, handle) in jobs.drain() {
-                handle.abort();
-            }
-            ids
-        };
-        {
-            let mut ports = self.webhook_ports.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            ports.clear();
-        }
-        for wf_id in &workflow_ids {
-            let _ = self.db.scheduler_set_status(wf_id, "stopped");
-            let _ = self.db.scheduler_clear_next_run(wf_id);
+        let _lifecycle = lock(&self.lifecycle);
+        let jobs: Vec<_> = lock(&self.jobs).drain().collect();
+        lock(&self.webhook_ports).clear();
+        for (wf_id, handle) in jobs {
+            handle.abort();
+            let _ = self.db.scheduler_set_status(&wf_id, "stopped");
+            let _ = self.db.scheduler_clear_next_run(&wf_id);
         }
     }
 
@@ -437,10 +424,8 @@ impl SchedulerDaemon {
         Ok(())
     }
 
-    /// Re-emits current `scheduler-status` for every active job, then emits
-    /// `scheduler-ready`. Called by the `request_scheduler_state` Tauri command
-    /// after the frontend has registered its `scheduler-status` listener.
-    /// This replaces the old 800 ms startup delay.
+    /// Re-emits `scheduler-status` for every active job, then `scheduler-ready`. Hosts
+    /// call it once their `scheduler-status` listener is registered.
     pub fn replay_state(&self) {
         let rows = match self.db.scheduler_list_active() {
             Ok(r)  => r,
@@ -515,93 +500,51 @@ impl SchedulerDaemon {
                 .map_err(|e| SchedulerError::Other { message: e.to_string() })?
         };
 
-        // Logs the same dangerous-node signal at every execution entry point,
-        // including the scheduled/always-on path, mirroring the identical
-        // check in `run_workflow` for a manual run — so a dangerous node
-        // type never executes unattended without this warning. Reached by
-        // both `start_job` (user clicks Start) and `start()` (always_on jobs
-        // re-armed at app launch), so one check here covers both without
-        // threading a new parameter through either call site. Warn-only —
-        // does not block; desktop's full-host-access default is unchanged.
-        // One extra `load_workflow_json` + parse per arm (not per execution
-        // tick) — acceptable at this frequency.
-        match db.load_workflow_json(&wf_id) {
-            Ok(Some(json)) => match Workflow::from_json(&json) {
-                Ok(wf) => {
-                    let dangerous = crate::nodes::dangerous_node_types_present(&wf.nodes);
-                    if !dangerous.is_empty() {
-                        tracing::warn!(
-                            workflow_id = %wf_id,
-                            node_types  = ?dangerous,
-                            "scheduler: workflow contains dangerous node type(s) {:?} — will \
-                             execute unattended on every scheduled/always-on run.",
-                            dangerous
-                        );
-                    }
-                }
-                Err(e) => {
-                    // A corrupted/unparseable stored workflow JSON must leave a
-                    // trace rather than silently skipping the dangerous-node
-                    // check with no diagnostic. Diagnostic-only — arming still
-                    // proceeds unchanged below.
+        // Warn only: a job that runs a dangerous node type unattended must leave a trace.
+        let stored = db.load_workflow_json(&wf_id).and_then(|json| {
+            let json = json.ok_or_else(|| "workflow JSON not found".to_string())?;
+            Workflow::from_json(&json).map_err(|e| e.to_string())
+        });
+        match stored {
+            Ok(wf) => {
+                let dangerous = crate::nodes::dangerous_node_types_present(&wf.nodes);
+                if !dangerous.is_empty() {
                     tracing::warn!(
                         workflow_id = %wf_id,
-                        error = %e,
-                        "scheduler: could not parse workflow JSON while checking for dangerous \
-                         node types — dangerous-node warning skipped for this arm (diagnostic \
-                         only, does not block scheduling)."
+                        node_types  = ?dangerous,
+                        "scheduler: workflow contains dangerous node type(s) that will execute \
+                         unattended on every scheduled run"
                     );
                 }
-            },
-            Ok(None) => {
-                tracing::warn!(
-                    workflow_id = %wf_id,
-                    "scheduler: no workflow JSON found while checking for dangerous node types \
-                     — dangerous-node warning skipped for this arm (diagnostic only, does not \
-                     block scheduling)."
-                );
             }
-            Err(e) => {
-                tracing::warn!(
-                    workflow_id = %wf_id,
-                    error = %e,
-                    "scheduler: failed to load workflow JSON while checking for dangerous node \
-                     types — dangerous-node warning skipped for this arm (diagnostic only, does \
-                     not block scheduling)."
-                );
-            }
+            Err(e) => tracing::warn!(
+                workflow_id = %wf_id,
+                error = %e,
+                "scheduler: dangerous-node check skipped"
+            ),
         }
 
         if let TriggerKind::Webhook { port, .. } = &trigger {
             claim_webhook_port(&*db, &ports_map, &wf_id, *port)?;
         }
 
-        let exec_lock = {
-            let mut locks = self.exec_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            Arc::clone(locks.entry(wf_id.clone()).or_insert_with(||
-                Arc::new(tokio::sync::Mutex::new(()))
-            ))
-        };
+        let exec_lock = Arc::clone(lock(&self.exec_locks).entry(wf_id.clone()).or_default());
 
-        let panic_cleanup = PanicCleanup {
-            jobs:  Arc::clone(&jobs_map),
-            ports: Arc::clone(&ports_map),
-            wf_id: wf_id.clone(),
-        };
-        let join_handle = Arc::new(rt.spawn(async move {
-            let _panic_cleanup = panic_cleanup;
+        // Held across the spawn so the task cannot look for its slot before it exists.
+        let mut jobs = lock(&self.jobs);
+        let handle = rt.spawn(async move {
+            // Built inside the task: dropping a never-polled future must not lock `jobs`.
+            let _cleanup = SlotCleanup { jobs: jobs_map, ports: ports_map, wf_id: wf_id.clone() };
             runner::run_job_loop(
-                wf_id.clone(), trigger, db, registry, cred_store,
+                wf_id, trigger, db, registry, cred_store,
                 event_sink, exec_lock, fire_immediately, env_allowlist,
                 shell_exec_disabled, code_exec_disabled, database_exec_disabled, caller_is_admin, code_sandbox_enabled,
                 code_max_memory_mb, parallel_execution, max_concurrent_nodes,
                 server_max_duration_secs, file_sandbox_dir, plugin_dir, run_semaphore,
                 shutting_down, active_runs, run_cancels,
             ).await;
-            jobs_map.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&wf_id);
-        }));
-
-        self.jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(workflow_id.to_string(), join_handle);
+        });
+        jobs.insert(workflow_id.to_string(), handle);
         Ok(())
     }
 
@@ -642,29 +585,16 @@ impl SchedulerDaemon {
         }
     }
 
-    fn emit_status(
-        &self,
-        workflow_id: &str,
-        status:      &str,
-        run_count:   i64,
-        last_run_at: Option<String>,
-        next_run_at: Option<String>,
-        last_error:  Option<String>,
-    ) {
-        let row = self.db.scheduler_get(workflow_id).ok().flatten();
-        let workflow_name = row.as_ref().map(|r| r.workflow_name.clone())
-            .unwrap_or_else(|| workflow_id.to_string());
-        let trigger_type = row.as_ref().and_then(|r| r.trigger_type());
-
+    fn emit_stopped(&self, workflow_id: &str, row: Option<&ScheduledJobRow>) {
         let payload = SchedulerStatusEvent {
             workflow_id:   workflow_id.to_string(),
-            workflow_name,
-            status:        status.to_string(),
-            run_count,
-            last_run_at,
-            next_run_at,
-            last_error,
-            trigger_type,
+            workflow_name: row.map_or_else(|| workflow_id.to_string(), |r| r.workflow_name.clone()),
+            status:        "stopped".to_string(),
+            run_count:     row.map_or(0, |r| r.run_count),
+            last_run_at:   row.and_then(|r| r.last_run_at.clone()),
+            next_run_at:   None,
+            last_error:    None,
+            trigger_type:  row.and_then(|r| r.trigger_type()),
             last_result:   None,
         };
         self.event_sink.emit("scheduler-status",
@@ -672,80 +602,64 @@ impl SchedulerDaemon {
     }
 }
 
-/// Frees a job's slot and webhook port when its task panics. The cleanup after
-/// `run_job_loop` is skipped by a panic, which would leave the workflow
-/// reporting `AlreadyRunning` and its port claimed until the process restarts.
-/// Does nothing on a normal finish or an abort: `stop_job` and `stop_all` have
-/// already removed the entry, and a restarted job may now own it.
-struct PanicCleanup {
-    jobs:  Arc<Mutex<HashMap<String, Arc<tokio::task::JoinHandle<()>>>>>,
-    ports: Arc<Mutex<HashMap<u16, String>>>,
+/// Frees a job's slot and webhook port when its task ends by itself, by returning or
+/// panicking. A no-op once `stop_job` or `stop_all` removed the entry, including when
+/// a newer job now owns it.
+struct SlotCleanup {
+    jobs:  JobMap,
+    ports: PortMap,
     wf_id: String,
 }
 
-impl Drop for PanicCleanup {
+impl Drop for SlotCleanup {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
+        if std::thread::panicking() {
+            tracing::error!(workflow_id = %self.wf_id, "scheduler: job task panicked");
+        }
+        let mut jobs = lock(&self.jobs);
+        if !jobs.get(&self.wf_id).is_some_and(|h| Some(h.id()) == tokio::task::try_id()) {
             return;
         }
-        tracing::error!(
-            workflow_id = %self.wf_id,
-            "scheduler: job task panicked; releasing its slot and webhook port"
-        );
-        self.jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.wf_id);
-        self.ports.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|_, holder| *holder != self.wf_id);
+        jobs.remove(&self.wf_id);
+        lock(&self.ports).retain(|_, holder| *holder != self.wf_id);
     }
 }
 
-/// Checks the webhook port registry for a conflict with a workflow other
-/// than `workflow_id`. A port already held by `workflow_id` itself is not a
-/// conflict — re-claiming its own port (e.g. on re-arm) is expected. Used by
-/// both `start_job` (interactive start) and `arm_job_internal` (covers both
-/// that same call and the launch-time re-arm path in `start()`), so a port
-/// conflict is caught the same way regardless of caller.
+/// A port held by `workflow_id` itself is not a conflict.
+fn port_conflict(
+    db:          &dyn SchedulerDb,
+    ports:       &HashMap<u16, String>,
+    workflow_id: &str,
+    port:        u16,
+) -> Result<(), SchedulerError> {
+    match ports.get(&port) {
+        Some(holder_id) if holder_id != workflow_id => {
+            let holder_name = db.scheduler_get(holder_id)
+                .ok().flatten()
+                .map(|r| r.workflow_name)
+                .unwrap_or_else(|| holder_id.clone());
+            Err(SchedulerError::PortConflict(PortConflict {
+                port,
+                held_by_workflow_id:   holder_id.clone(),
+                held_by_workflow_name: holder_name,
+            }))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn check_webhook_port(
     db:          &dyn SchedulerDb,
     ports:       &Mutex<HashMap<u16, String>>,
     workflow_id: &str,
     port:        u16,
 ) -> Result<(), SchedulerError> {
-    let ports = ports.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(holder_id) = ports.get(&port) {
-        if holder_id != workflow_id {
-            let holder_name = db.scheduler_get(holder_id)
-                .ok().flatten()
-                .map(|r| r.workflow_name)
-                .unwrap_or_else(|| holder_id.clone());
-            return Err(SchedulerError::PortConflict(PortConflict {
-                port,
-                held_by_workflow_id:   holder_id.clone(),
-                held_by_workflow_name: holder_name,
-            }));
-        }
-    }
-    Ok(())
+    port_conflict(db, &lock(ports), workflow_id, port)
 }
 
-/// Real OS-level probe for whether `port` can actually be bound right now —
-/// not just absent from our own in-memory `webhook_ports` registry (see
-/// `check_webhook_port` above, which only catches a conflict between two of
-/// *our own* scheduled jobs). Two things `check_webhook_port` alone cannot
-/// see: an ad-hoc `run_workflow` execution of the Webhook node itself
-/// (aerini-engine/src/nodes/webhook.rs, tracked in its own process-global
-/// `ACTIVE_PORTS` set, entirely separate from this module), and any
-/// unrelated process on the machine.
-///
-/// Binding here and dropping immediately doesn't fully close the race —
-/// another process could still grab the port in the moment between this
-/// probe and `run_job_loop`'s real bind — but it converts the common case
-/// (the port is already held when Start is clicked) into an immediate,
-/// synchronous error the caller can act on right away, the same way a
-/// `check_webhook_port` conflict already is. `claim_webhook_port` below
-/// calls this while still holding the registry lock, closing that same gap
-/// against a second *scheduler-side* claim the way its own insert already
-/// does — only an external, non-scheduler process can still win the
-/// remaining, narrower race.
+/// Binds and drops the port, to catch holders outside the scheduler's registry (a
+/// manual run's listener or another process). Another process can still take the port
+/// before the job loop binds it.
 fn probe_port_is_free(port: u16) -> Result<(), SchedulerError> {
     std::net::TcpListener::bind(("127.0.0.1", port))
         .map(|_| ())
@@ -756,55 +670,31 @@ fn probe_port_is_free(port: u16) -> Result<(), SchedulerError> {
         }))
 }
 
-/// Checks the in-memory registry for a conflict with another workflow,
-/// probes that the port is actually free at the OS level, and claims it for
-/// `workflow_id` — all under one lock acquisition, so two concurrent arms
-/// targeting the same free port can't both pass the checks before either
-/// inserts. Used only by `arm_job_internal`, which always needs the insert
-/// to follow a clean check; `start_job`'s own earlier pre-check has no
-/// insert and keeps using `check_webhook_port` (plus its own, separately
-/// non-atomic `probe_port_is_free` call — a fail-fast UX hint doesn't need
-/// this function's stronger guarantee).
+/// Checks, probes and records the claim under one lock.
 fn claim_webhook_port(
     db:          &dyn SchedulerDb,
     ports:       &Mutex<HashMap<u16, String>>,
     workflow_id: &str,
     port:        u16,
 ) -> Result<(), SchedulerError> {
-    let mut ports = ports.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(holder_id) = ports.get(&port) {
-        if holder_id != workflow_id {
-            let holder_name = db.scheduler_get(holder_id)
-                .ok().flatten()
-                .map(|r| r.workflow_name)
-                .unwrap_or_else(|| holder_id.clone());
-            return Err(SchedulerError::PortConflict(PortConflict {
-                port,
-                held_by_workflow_id:   holder_id.clone(),
-                held_by_workflow_name: holder_name,
-            }));
-        }
-    }
+    let mut ports = lock(ports);
+    port_conflict(db, &ports, workflow_id, port)?;
     probe_port_is_free(port)?;
     ports.insert(port, workflow_id.to_string());
     Ok(())
 }
 
-pub fn extract_trigger(workflow: &Workflow) -> Result<TriggerKind, String> {
+/// First node, in `workflow.nodes` order, that no wire or failure route leads into.
+fn entry_node(workflow: &Workflow) -> Option<&WorkflowNode> {
     let has_incoming: std::collections::HashSet<&str> = workflow.edges
         .iter()
         .flat_map(|e| std::iter::once(e.to_node.as_str()).chain(e.on_failure.as_deref()))
         .collect();
+    workflow.nodes.iter().find(|n| !has_incoming.contains(n.id.as_str()))
+}
 
-    let entry_nodes: Vec<_> = workflow.nodes.iter()
-        .filter(|n| !has_incoming.contains(n.id.as_str()))
-        .collect();
-
-    if entry_nodes.is_empty() {
-        return Err("Workflow has no entry node".to_string());
-    }
-
-    let node = entry_nodes[0];
+pub fn extract_trigger(workflow: &Workflow) -> Result<TriggerKind, String> {
+    let node = entry_node(workflow).ok_or_else(|| "Workflow has no entry node".to_string())?;
 
     match node.node_type_id.as_str() {
         "schedule" => {
@@ -847,10 +737,7 @@ pub fn extract_trigger(workflow: &Workflow) -> Result<TriggerKind, String> {
             Ok(TriggerKind::Webhook { port, path, method, secret, dedup_window_secs, validate_timestamp })
         }
         "manual_trigger" => Ok(TriggerKind::Manual),
-        // Any other node type is a candidate plugin trigger and uses the entry node's type_id and config.
-        // Whether a plugin exporting `trigger` with this type_id is installed is not checked here: like
-        // `Cron`'s expr above, it is checked when the job's loop begins (`PluginLoader::start_trigger`),
-        // and a failure surfaces through the same `scheduler-status` error event as any other trigger.
+        // Whether a trigger plugin exists for the type is checked when the job loop starts.
         other => Ok(TriggerKind::Plugin {
             type_id: other.to_string(),
             config:  node.config.to_string(),
@@ -867,74 +754,49 @@ fn delta_from_secs(secs: u64) -> Option<chrono::Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::migration::CURRENT_VERSION;
+    use crate::model::{NodeType, WorkflowEdge};
 
-    type JobMap  = Arc<Mutex<HashMap<String, Arc<tokio::task::JoinHandle<()>>>>>;
-    type PortMap = Arc<Mutex<HashMap<u16, String>>>;
-
-    fn guard_fixture() -> (PanicCleanup, JobMap, PortMap, tokio::runtime::Runtime) {
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let jobs = Arc::new(Mutex::new(HashMap::new()));
-        jobs.lock().unwrap().insert("wf".to_string(), Arc::new(rt.spawn(async {})));
-        let ports = Arc::new(Mutex::new(HashMap::from([
-            (9000u16, "wf".to_string()),
-            (9001u16, "other".to_string()),
-        ])));
-        let guard = PanicCleanup {
-            jobs:  Arc::clone(&jobs),
-            ports: Arc::clone(&ports),
-            wf_id: "wf".to_string(),
-        };
-        (guard, jobs, ports, rt)
-    }
-
-    #[test]
-    fn panicking_job_task_releases_its_slot_and_port_only() {
-        let (guard, jobs, ports, _rt) = guard_fixture();
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _guard = guard;
-            panic!("job task panic");
-        }));
-        assert!(jobs.lock().unwrap().is_empty());
-        let ports = ports.lock().unwrap();
-        assert_eq!(ports.len(), 1);
-        assert_eq!(ports.get(&9001).map(String::as_str), Some("other"));
-    }
-
-    #[test]
-    fn job_task_finishing_without_panic_leaves_slot_and_port_alone() {
-        let (guard, jobs, ports, _rt) = guard_fixture();
-        drop(guard);
-        assert_eq!(jobs.lock().unwrap().len(), 1);
-        assert_eq!(ports.lock().unwrap().len(), 2);
-    }
-
+    #[derive(Default)]
     struct MockDb {
-        rows: HashMap<String, ScheduledJobRow>,
+        rows: Mutex<HashMap<String, ScheduledJobRow>>,
+        workflow_json: Option<String>,
     }
 
     impl MockDb {
         fn with_row(workflow_id: &str, workflow_name: &str) -> Self {
-            let mut rows = HashMap::new();
-            rows.insert(workflow_id.to_string(), ScheduledJobRow {
+            let db = MockDb::default();
+            lock(&db.rows).insert(workflow_id.to_string(), ScheduledJobRow {
                 workflow_id:   workflow_id.to_string(),
                 workflow_name: workflow_name.to_string(),
                 trigger_kind:  "{}".to_string(),
-                status:        "active".to_string(),
+                status:        "stopped".to_string(),
                 always_on:     false,
-                run_count:     0,
-                last_run_at:   None,
+                run_count:     3,
+                last_run_at:   Some("2026-01-02T00:00:00Z".to_string()),
                 next_run_at:   None,
                 last_error:    None,
                 created_at:    "2026-01-01T00:00:00Z".to_string(),
             });
-            MockDb { rows }
+            db
+        }
+
+        fn with_schedule(config: serde_json::Value) -> Self {
+            let wf = workflow(vec![node("start", "schedule", config)], vec![]);
+            MockDb {
+                workflow_json: Some(serde_json::to_string(&wf).unwrap()),
+                ..MockDb::with_row("wf", "wf")
+            }
         }
     }
 
     impl SchedulerDb for MockDb {
         fn scheduler_list_active(&self) -> Result<Vec<ScheduledJobRow>, String> { Ok(vec![]) }
         fn scheduler_list_all(&self) -> Result<Vec<ScheduledJobRow>, String> { Ok(vec![]) }
-        fn scheduler_upsert(&self, _row: &ScheduledJobRow) -> Result<(), String> { Ok(()) }
+        fn scheduler_upsert(&self, row: &ScheduledJobRow) -> Result<(), String> {
+            lock(&self.rows).insert(row.workflow_id.clone(), row.clone());
+            Ok(())
+        }
         fn scheduler_update_run(
             &self,
             _workflow_id: &str,
@@ -946,9 +808,13 @@ mod tests {
         fn scheduler_clear_next_run(&self, _workflow_id: &str) -> Result<(), String> { Ok(()) }
         fn scheduler_update_next_run_at(&self, _workflow_id: &str, _next_run_at: &str) -> Result<(), String> { Ok(()) }
         fn scheduler_get(&self, workflow_id: &str) -> Result<Option<ScheduledJobRow>, String> {
-            Ok(self.rows.get(workflow_id).cloned())
+            Ok(lock(&self.rows).get(workflow_id).cloned())
         }
-        fn load_workflow_json(&self, _workflow_id: &str) -> Result<Option<String>, String> { Ok(None) }
+        fn load_workflow_json(&self, _workflow_id: &str) -> Result<Option<String>, String> {
+            // Widens the window two concurrent starts would race through.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            Ok(self.workflow_json.clone())
+        }
     }
 
     struct NoCreds;
@@ -964,6 +830,143 @@ mod tests {
         fn emit(&self, _event: &str, _payload: serde_json::Value) {}
     }
 
+    fn daemon(db: MockDb) -> SchedulerDaemon {
+        SchedulerDaemon::new(
+            Arc::new(db),
+            Arc::new(Reloadable::new(NodeRegistry::new())),
+            Arc::new(NoCreds),
+            Arc::new(NullSink),
+        )
+    }
+
+    fn node(id: &str, type_id: &str, config: serde_json::Value) -> WorkflowNode {
+        WorkflowNode {
+            id: id.to_string(),
+            node_type_id: type_id.to_string(),
+            node_type: NodeType::Utility,
+            name: id.to_string(),
+            config,
+            credentials: HashMap::new(),
+            input_schema: serde_json::json!({}),
+            output_schema: serde_json::json!({}),
+            retry: Default::default(),
+            fallback_node: None,
+            disabled: false,
+            position: Default::default(),
+        }
+    }
+
+    fn workflow(nodes: Vec<WorkflowNode>, edges: Vec<WorkflowEdge>) -> Workflow {
+        Workflow {
+            annotations: vec![],
+            schema_version: CURRENT_VERSION.to_string(),
+            id: "wf".to_string(),
+            name: "wf".to_string(),
+            description: String::new(),
+            nodes,
+            edges,
+            metadata: Default::default(),
+            max_duration_secs: None,
+            unlimited_duration: false,
+            parallel_execution: false,
+            max_concurrent_nodes: None,
+            settings: Default::default(),
+        }
+    }
+
+    fn far_future_once() -> serde_json::Value {
+        serde_json::json!({"mode": "once", "run_at": "2999-01-01T00:00:00Z"})
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_starts_of_one_workflow_arm_a_single_job() {
+        let daemon = Arc::new(daemon(MockDb::with_schedule(far_future_once())));
+        let starts: Vec<_> = (0..2)
+            .map(|_| {
+                let daemon = Arc::clone(&daemon);
+                tokio::task::spawn_blocking(move || daemon.start_job("wf", None, None))
+            })
+            .collect();
+        let mut results = Vec::new();
+        for start in starts {
+            results.push(start.await.unwrap());
+        }
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{results:?}");
+        assert!(results.iter().any(|r| matches!(r, Err(SchedulerError::AlreadyRunning))));
+        daemon.stop_all();
+    }
+
+    #[tokio::test]
+    async fn restarting_a_job_keeps_its_creation_time_and_run_history() {
+        let daemon = daemon(MockDb::with_schedule(far_future_once()));
+        daemon.start_job("wf", None, None).unwrap();
+        let row = daemon.get_job("wf").unwrap().unwrap();
+        assert_eq!(row.created_at, "2026-01-01T00:00:00Z");
+        assert_eq!(row.last_run_at.as_deref(), Some("2026-01-02T00:00:00Z"));
+        assert_eq!(row.run_count, 3);
+        daemon.stop_all();
+    }
+
+    #[tokio::test]
+    async fn an_invalid_cron_expression_is_refused_before_the_job_is_armed() {
+        let daemon = daemon(MockDb::with_schedule(serde_json::json!({"mode": "cron", "cron_expr": "nope"})));
+        assert!(matches!(daemon.start_job("wf", None, None), Err(SchedulerError::Other { .. })));
+        assert!(lock(&daemon.jobs).is_empty());
+        assert_eq!(daemon.get_job("wf").unwrap().unwrap().status, "stopped");
+    }
+
+    #[test]
+    fn an_oversized_run_limit_is_clamped_to_what_the_semaphore_accepts() {
+        let daemon = daemon(MockDb::default()).with_max_concurrent_runs(usize::MAX);
+        assert_eq!(daemon.run_semaphore.available_permits(), Semaphore::MAX_PERMITS);
+    }
+
+    /// Runs a task holding a `SlotCleanup` for "wf" to its end, and returns what is left.
+    async fn end_job_task(owns_slot: bool, panics: bool) -> (JobMap, PortMap) {
+        let jobs: JobMap = Default::default();
+        let ports: PortMap = Arc::new(Mutex::new(HashMap::from([
+            (9000u16, "wf".to_string()),
+            (9001u16, "other".to_string()),
+        ])));
+        let cleanup = SlotCleanup { jobs: Arc::clone(&jobs), ports: Arc::clone(&ports), wf_id: "wf".to_string() };
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _cleanup = cleanup;
+            wait.await.unwrap();
+            assert!(!panics, "job task panic");
+        });
+        let ended = if owns_slot {
+            lock(&jobs).insert("wf".to_string(), task);
+            go.send(()).unwrap();
+            while !lock(&jobs).is_empty() {
+                tokio::task::yield_now().await;
+            }
+            return (jobs, ports);
+        } else {
+            lock(&jobs).insert("wf".to_string(), tokio::spawn(async {}));
+            go.send(()).unwrap();
+            task.await
+        };
+        assert_eq!(ended.is_err(), panics);
+        (jobs, ports)
+    }
+
+    #[tokio::test]
+    async fn a_job_task_that_returns_or_panics_releases_its_slot_and_port_only() {
+        for panics in [false, true] {
+            let (jobs, ports) = end_job_task(true, panics).await;
+            assert!(lock(&jobs).is_empty());
+            assert_eq!(*lock(&ports), HashMap::from([(9001u16, "other".to_string())]));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replaced_job_task_leaves_the_newer_slot_and_port_alone() {
+        let (jobs, ports) = end_job_task(false, false).await;
+        assert_eq!(lock(&jobs).len(), 1);
+        assert_eq!(lock(&ports).len(), 2);
+    }
+
     #[test]
     fn delta_from_secs_rejects_values_chrono_cannot_hold() {
         assert_eq!(delta_from_secs(90), Some(chrono::Duration::seconds(90)));
@@ -973,31 +976,18 @@ mod tests {
 
     #[test]
     fn server_max_duration_is_clamped_to_the_executor_range() {
-        let daemon = || SchedulerDaemon::new(
-            Arc::new(MockDb::with_row("wf-a", "Workflow A")),
-            Arc::new(Reloadable::new(NodeRegistry::new())),
-            Arc::new(NoCreds),
-            Arc::new(NullSink),
-        );
+        let daemon = || daemon(MockDb::default());
         assert_eq!(daemon().with_server_max_duration_secs(Some(u64::MAX)).server_max_duration_secs, Some(86400));
         assert_eq!(daemon().with_server_max_duration_secs(Some(1)).server_max_duration_secs, Some(10));
         assert_eq!(daemon().with_server_max_duration_secs(None).server_max_duration_secs, None);
     }
 
     #[test]
-    fn check_webhook_port_allows_free_port() {
-        let db = MockDb::with_row("wf-a", "Workflow A");
-        let ports: Mutex<HashMap<u16, String>> = Mutex::new(HashMap::new());
+    fn check_webhook_port_allows_a_free_or_own_port() {
+        let db = MockDb::default();
+        let ports = Mutex::new(HashMap::from([(4000u16, "wf-a".to_string())]));
         assert!(check_webhook_port(&db, &ports, "wf-a", 4000).is_ok());
-    }
-
-    #[test]
-    fn check_webhook_port_allows_reclaiming_own_port() {
-        let db = MockDb::with_row("wf-a", "Workflow A");
-        let mut map = HashMap::new();
-        map.insert(4000u16, "wf-a".to_string());
-        let ports = Mutex::new(map);
-        assert!(check_webhook_port(&db, &ports, "wf-a", 4000).is_ok());
+        assert!(check_webhook_port(&db, &ports, "wf-a", 4001).is_ok());
     }
 
     #[test]
@@ -1018,10 +1008,6 @@ mod tests {
 
     #[test]
     fn claim_webhook_port_claims_free_port_and_updates_registry() {
-        // Real bind now happens inside claim_webhook_port (the OS-level
-        // probe) — get a port the OS confirms is free right now rather than
-        // a hardcoded number, so this doesn't flake if something else on the
-        // machine happens to hold it.
         let port = std::net::TcpListener::bind(("127.0.0.1", 0))
             .expect("failed to bind an ephemeral port for the test")
             .local_addr().expect("failed to read local_addr").port();
@@ -1055,9 +1041,6 @@ mod tests {
         );
     }
 
-    /// Normal case: a port nothing is listening on passes the probe. Uses
-    /// port 0 (OS picks a free one) rather than a hardcoded port number —
-    /// this test suite may run in parallel with others on the same machine.
     #[test]
     fn probe_port_is_free_accepts_a_genuinely_free_port() {
         let port = std::net::TcpListener::bind(("127.0.0.1", 0))
@@ -1066,10 +1049,6 @@ mod tests {
         assert!(probe_port_is_free(port).is_ok());
     }
 
-    /// Edge case check_webhook_port alone can never catch: a port genuinely
-    /// held by a real listener (standing in for the ad-hoc Run path's own
-    /// listener, or any other process) — not just one recorded in our own
-    /// in-memory `webhook_ports` map.
     #[test]
     fn probe_port_is_free_rejects_a_port_held_by_a_real_listener() {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
@@ -1082,10 +1061,6 @@ mod tests {
         }
     }
 
-    /// Proves the two merged mechanisms are actually wired together: a port
-    /// absent from the in-memory registry (so `check_webhook_port` alone
-    /// would pass it) but genuinely held by a real listener must still be
-    /// rejected by `claim_webhook_port`, and rejection must not insert.
     #[test]
     fn claim_webhook_port_rejects_when_os_level_probe_fails_and_does_not_insert() {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
@@ -1106,31 +1081,10 @@ mod tests {
     }
     #[test]
     fn on_failure_target_listed_first_is_not_mistaken_for_the_trigger() {
-        use crate::migration::CURRENT_VERSION;
-        use crate::model::{NodeType, Workflow, WorkflowEdge, WorkflowNode};
-
-        let node = |id: &str, type_id: &str| WorkflowNode {
-            id: id.to_string(),
-            node_type_id: type_id.to_string(),
-            node_type: NodeType::Utility,
-            name: id.to_string(),
-            config: serde_json::json!({}),
-            credentials: HashMap::new(),
-            input_schema: serde_json::json!({}),
-            output_schema: serde_json::json!({}),
-            retry: Default::default(),
-            fallback_node: None,
-            disabled: false,
-            position: Default::default(),
-        };
-        let wf = Workflow {
-            annotations: vec![],
-            schema_version: CURRENT_VERSION.to_string(),
-            id: "wf".to_string(),
-            name: "wf".to_string(),
-            description: String::new(),
-            nodes: vec![node("recovery", "http"), node("start", "manual_trigger"), node("work", "http")],
-            edges: vec![WorkflowEdge {
+        let plain = |id: &str, type_id: &str| node(id, type_id, serde_json::json!({}));
+        let wf = workflow(
+            vec![plain("recovery", "http"), plain("start", "manual_trigger"), plain("work", "http")],
+            vec![WorkflowEdge {
                 id: "e1".to_string(),
                 from_node: "start".to_string(),
                 from_port: "output".to_string(),
@@ -1140,49 +1094,13 @@ mod tests {
                 on_success: None,
                 on_failure: Some("recovery".to_string()),
             }],
-            metadata: Default::default(),
-            max_duration_secs: None,
-            unlimited_duration: false,
-            parallel_execution: false,
-            max_concurrent_nodes: None,
-            settings: Default::default(),
-        };
+        );
         assert!(matches!(extract_trigger(&wf), Ok(TriggerKind::Manual)));
     }
 
     #[test]
     fn webhook_validate_timestamp_is_read_from_node_config_and_bad_values_are_rejected() {
-        use crate::migration::CURRENT_VERSION;
-        use crate::model::{NodeType, Workflow, WorkflowNode};
-
-        let wf_with = |config: serde_json::Value| Workflow {
-            annotations: vec![],
-            schema_version: CURRENT_VERSION.to_string(),
-            id: "wf".to_string(),
-            name: "wf".to_string(),
-            description: String::new(),
-            nodes: vec![WorkflowNode {
-                id: "hook".to_string(),
-                node_type_id: "webhook".to_string(),
-                node_type: NodeType::Utility,
-                name: "hook".to_string(),
-                config,
-                credentials: HashMap::new(),
-                input_schema: serde_json::json!({}),
-                output_schema: serde_json::json!({}),
-                retry: Default::default(),
-                fallback_node: None,
-                disabled: false,
-                position: Default::default(),
-            }],
-            edges: vec![],
-            metadata: Default::default(),
-            max_duration_secs: None,
-            unlimited_duration: false,
-            parallel_execution: false,
-            max_concurrent_nodes: None,
-            settings: Default::default(),
-        };
+        let wf_with = |config| workflow(vec![node("hook", "webhook", config)], vec![]);
 
         let on = extract_trigger(&wf_with(serde_json::json!({"port": 3456, "validate_timestamp": true})));
         assert!(matches!(on, Ok(TriggerKind::Webhook { validate_timestamp: true, .. })), "got {on:?}");

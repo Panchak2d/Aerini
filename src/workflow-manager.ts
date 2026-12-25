@@ -10,7 +10,7 @@ import type { Canvas } from "./canvas/Canvas";
 import type { CanvasNode } from "./canvas/Node";
 import { ensureIcons } from "./icon-cache";
 import type { Connector } from "./canvas/Connector";
-import { isTauri } from "./utils";
+import { isTauri, isImeKey } from "./utils";
 import { isWorkflowNameTaken } from "./workflow-names";
 import { parseSavedViewport } from "./canvas/viewport";
 import { activateZone } from "./sidebar-sections";
@@ -888,7 +888,7 @@ export class WorkflowManager {
       setTimeout(() => document.addEventListener("mousedown", dismiss, true), 0);
       inp.addEventListener("blur", commit);
       inp.addEventListener("keydown", e => {
-        if (e.key === "Enter") { inp.blur(); }
+        if (e.key === "Enter" && !isImeKey(e)) { inp.blur(); }
         if (e.key === "Escape") {
           settled = true;
           document.removeEventListener("mousedown", dismiss, true);
@@ -1238,7 +1238,7 @@ export class WorkflowManager {
     inp.addEventListener("blur", commit);
     inp.addEventListener("keydown", e => {
       e.stopPropagation(); // don't let Enter/Escape reach the row's own roving-nav handler
-      if (e.key === "Enter") inp.blur();
+      if (e.key === "Enter" && !isImeKey(e)) inp.blur();
       if (e.key === "Escape") {
         settled = true;
         document.removeEventListener("mousedown", dismiss, true);
@@ -1760,13 +1760,7 @@ export class WorkflowManager {
 
   /** Returns version history for the current workflow (SQLite in Tauri, empty in browser). */
   async getVersions(): Promise<VersionRow[]> {
-    if (!isTauri()) return [];
-    try {
-      return await listVersions(this.currentId);
-    } catch (e) {
-      console.error("Aerini: listVersions failed:", e);
-      return [];
-    }
+    return isTauri() ? listVersions(this.currentId) : [];
   }
 
   /** Returns the raw snapshot JSON for a single version, or null if not found / not in Tauri. */
@@ -1951,7 +1945,7 @@ export class WorkflowManager {
 
       inp.addEventListener("blur", commit);
       inp.addEventListener("keydown", e => {
-        if (e.key === "Enter")  { inp.blur(); }
+        if (e.key === "Enter" && !isImeKey(e))  { inp.blur(); }
         if (e.key === "Escape") { cancelled = true; inp.blur(); }
       });
     }); // end new Promise

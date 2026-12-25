@@ -29,7 +29,7 @@ petgraph = "0.8"
 # SQLite
 rusqlite    = { version = "0.41", features = ["bundled"] }
 r2d2        = "0.8"
-r2d2_sqlite = { version = "0.36", features = ["bundled"] }
+r2d2_sqlite = "0.36"
 dashmap     = "6.1"
 
 # Encryption (credential store)
@@ -47,12 +47,12 @@ url     = "2"
 # the node strips markup itself.
 feed-rs = { version = "=3.0.0", default-features = false }
 
-# Webhook node HTTP server (already transitive via reqwest; listed explicitly for clarity)
+# Webhook node HTTP server
 hyper          = { version = "1", features = ["server", "client", "http1"] }
 hyper-util     = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 
-# Streaming query rows (StreamExt::next); already in the tree through sqlx and reqwest
+# Streaming query rows (StreamExt::next)
 futures-util = { version = "0.3", default-features = false }
 
 # Email node
@@ -69,7 +69,7 @@ subtle = "2.6"
 blake3 = "1"
 
 # Plugin signature verification (plugin_loader::signature). Verify-only: the default "fast" and
-# "zeroize" features serve signing, which this app never does. Same convention as src-tauri/Cargo.toml.
+# "zeroize" features serve signing, which this app never does.
 ed25519-dalek = { version = "3.0.0", default-features = false }
 
 # Diagnostics
@@ -90,8 +90,8 @@ tempfile = "3"
 # version requirement the dependent does not accept.
 pdf-writer = "0.15.0"
 # Writes the .docx package in nodes/text_to_file.rs; tests/workflow_schema.rs reads the
-# shipped example package. Same features as src-tauri. Production code only writes archives,
-# so no entry is ever read or extracted from untrusted input.
+# shipped example package. Production code only writes archives, so no entry is ever read or
+# extracted from untrusted input.
 zip = { version = "9.1", default-features = false, features = ["deflate"] }
 
 # Webhook node: RAII port-deregistration guard on all exit paths
