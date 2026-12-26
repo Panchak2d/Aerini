@@ -4,6 +4,7 @@ import { MAX_NOTE_TEXT, MAX_FRAME_TITLE } from "../canvas/note-format";
 import { NOTE_COLORS, NOTE_COLOR_VAR, noteColorLabel, noteColorOf } from "../canvas/note-colors";
 import { NOTE_SIZES, NOTE_SIZE_LABEL, NOTE_SIZE_NAME, noteSizeOf } from "../canvas/note-geometry";
 import { toggleBold, insertLink, toggleChecklist, continueChecklist, type TextEdit } from "../note-editing";
+import { isImeKey } from "../utils";
 
 const MIN_EDITOR_W = 260;
 
@@ -19,8 +20,12 @@ function tool(label: string, title: string, run: () => void): HTMLButtonElement 
   return b;
 }
 
+let active: { node: CanvasNode; wrap: HTMLElement; field: HTMLElement; close: () => void } | null = null;
+
 export function showNoteEditor(node: CanvasNode, canvasEl: HTMLCanvasElement, onChange: () => void): void {
-  document.getElementById("note-inline-editor")?.remove();
+  // Closing an empty new note deletes it, so reopening the same one must not close it first.
+  if (active?.node === node && active.wrap.isConnected) { active.field.focus(); return; }
+  active?.close();
 
   const canvas = (canvasEl as unknown as { __canvas?: Canvas }).__canvas;
   if (!canvas) return;
@@ -154,6 +159,7 @@ export function showNoteEditor(node: CanvasNode, canvasEl: HTMLCanvasElement, on
   const close = (): void => {
     if (closed) return;
     closed = true;
+    if (active?.wrap === wrap) active = null;
     cancelAnimationFrame(raf);
     wrap.remove();
     document.removeEventListener("mousedown", dismiss, true);
@@ -167,14 +173,16 @@ export function showNoteEditor(node: CanvasNode, canvasEl: HTMLCanvasElement, on
     if (!wrap.contains(e.target as Node)) close();
   }
   document.addEventListener("mousedown", dismiss, true);
+  active = { node, wrap, field, close };
 
   (field as HTMLElement).addEventListener("keydown", (e: KeyboardEvent) => {
+    if (isImeKey(e)) { e.stopPropagation(); return; }
     const mod = e.ctrlKey || e.metaKey;
     if (e.key === "Escape" || (frame && e.key === "Enter")) { e.preventDefault(); e.stopPropagation(); close(); return; }
     if (frame) return;
     if (mod && e.key.toLowerCase() === "b") { e.preventDefault(); apply(toggleBold(field.value, ...selection())); return; }
     if (mod && e.key.toLowerCase() === "k") { e.preventDefault(); e.stopPropagation(); apply(insertLink(field.value, ...selection())); return; }
-    if (e.key === "Enter" && !e.shiftKey && !mod && !e.isComposing) {
+    if (e.key === "Enter" && !e.shiftKey && !mod) {
       const [s, en] = selection();
       const edit = s === en ? continueChecklist(field.value, s) : null;
       if (edit) { e.preventDefault(); apply(edit); }

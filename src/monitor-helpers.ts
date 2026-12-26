@@ -11,6 +11,7 @@ export interface MonitorRow {
   finishedAt?: number;
   nextRunAt?: string | null;
   alwaysOn?: boolean;
+  runCount?: number;
   /** "interval" | "cron" | "once" | "webhook" | "manual" | "plugin"; absent when unknown. */
   triggerType?: string | null;
 }
@@ -55,9 +56,13 @@ export function collectRows(jobs: BgJob[], idleWfs: WorkflowSummary[]): MonitorR
     finishedAt: j.finishedAt,
     nextRunAt: j.nextRunAt,
     alwaysOn: j.alwaysOn,
+    runCount: j.runCount,
     triggerType: j.triggerType,
   }));
-  for (const wf of idleWfs) rows.push({ id: wf.id, name: wf.name, status: "idle" });
+  const jobIds = new Set(jobs.map(j => j.id));
+  for (const wf of idleWfs) {
+    if (!jobIds.has(wf.id)) rows.push({ id: wf.id, name: wf.name, status: "idle" });
+  }
   return rows;
 }
 
@@ -79,10 +84,6 @@ export function formatDuration(ms: number): string {
   return secs < 60 ? `${secs}s` : `${Math.round(secs / 60)}m`;
 }
 
-// Tightened per-status row copy ("Failed 2m ago" / "Last run 12m ago"),
-// reusing formatDuration — the file's one existing time-formatter — rather
-// than adding a second one. `now` defaults to Date.now() but is an explicit
-// param so this stays a pure, directly-testable function.
 export function formatRowStatusCopy(row: MonitorRow, now: number = Date.now()): string {
   if (isListening(row)) return "Listening";
   if (row.status === "running" && row.startedAt) return formatDuration(now - row.startedAt);
@@ -105,7 +106,6 @@ export function updatePeak(reading: number | null, prevPeak: number | null): num
   return prevPeak;
 }
 
-// The only place nextRunAt gets formatted — not a second formatter alongside it.
 export function formatNextRun(secsLeft: number): string {
   return secsLeft < 60
     ? `Next run ${secsLeft}s`

@@ -8,7 +8,7 @@ vi.mock("../ipc/workflow", () => ({
   },
 }));
 
-import { startWithPortFallback } from "../panels/MonitorPanel";
+import { startWithPortFallback } from "../scheduler-actions";
 import { startScheduledWorkflow } from "../ipc/workflow";
 
 const mockStart = vi.mocked(startScheduledWorkflow);
@@ -17,7 +17,7 @@ beforeEach(() => {
   mockStart.mockReset();
 });
 
-describe("MonitorPanel.startWithPortFallback", () => {
+describe("startWithPortFallback", () => {
   it("normal case: starts on the first try, reports no fallback was needed", async () => {
     mockStart.mockResolvedValueOnce(undefined);
 

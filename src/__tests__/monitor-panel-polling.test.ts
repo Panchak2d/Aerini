@@ -17,6 +17,8 @@ vi.mock("../confirm", () => ({ showConfirm: vi.fn() }));
 import { mountMonitorPanel, unmountMonitorPanel } from "../panels/MonitorPanel";
 import { getMemoryBreakdown, getProcessMemory } from "../ipc/memory";
 import { listWorkflows } from "../ipc/workflow";
+import { getRecentPerformance } from "../ipc/performance";
+import { getBgJobs } from "../run-manager";
 
 describe("MonitorPanel polling", () => {
   beforeEach(() => {
@@ -52,5 +54,55 @@ describe("MonitorPanel polling", () => {
     await vi.advanceTimersByTimeAsync(100);
     expect(vi.mocked(getMemoryBreakdown).mock.calls.length).toBeGreaterThanOrEqual(2);
     release([]);
+  });
+});
+
+describe("MonitorPanel rows", () => {
+  const rowNames = () => Array.from(document.querySelectorAll("#monitor-list .bg-job-name"), el => el.textContent);
+  const notice = () => document.getElementById("monitor-list-error")!;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    document.body.innerHTML = `<div id="monitor-area"></div><div id="zone-monitor"></div>`;
+    vi.mocked(getProcessMemory).mockResolvedValue({ current_bytes: 1, peak_bytes: 1 } as never);
+    vi.mocked(getMemoryBreakdown).mockResolvedValue([]);
+    vi.mocked(getRecentPerformance).mockResolvedValue(null);
+    vi.mocked(listWorkflows).mockResolvedValue([]);
+  });
+  afterEach(() => {
+    unmountMonitorPanel();
+    vi.useRealTimers();
+    vi.resetAllMocks();
+  });
+
+  it("keeps the last workflow list and says so when a refresh fails", async () => {
+    vi.mocked(listWorkflows).mockResolvedValueOnce([{ id: "a", name: "A" }] as never).mockRejectedValue(new Error("db"));
+    mountMonitorPanel();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(notice().classList.contains("hidden")).toBe(true);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(rowNames()).toEqual(["A"]);
+    expect(notice().classList.contains("hidden")).toBe(false);
+  });
+
+  it("does not claim there are no workflows when the first read fails", async () => {
+    vi.mocked(listWorkflows).mockRejectedValue(new Error("db"));
+    mountMonitorPanel();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(notice().classList.contains("hidden")).toBe(false);
+    expect(document.getElementById("monitor-list")!.textContent).not.toContain("No workflows yet");
+  });
+
+  it("reads a row's last memory figure once per finished run, not on every tick", async () => {
+    const job = { id: "a", name: "A", status: "done", startedAt: 0, finishedAt: 1, runCount: 1 };
+    vi.mocked(getBgJobs).mockReturnValue([job] as never);
+    mountMonitorPanel();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(getRecentPerformance).toHaveBeenCalledTimes(1);
+    vi.mocked(getRecentPerformance).mockResolvedValue({ final_bytes: 2048 } as never);
+    vi.mocked(getBgJobs).mockReturnValue([{ ...job, finishedAt: 2, runCount: 2 }] as never);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(getRecentPerformance).toHaveBeenCalledTimes(2);
+    expect(document.querySelector(".monitor-row:not(.monitor-row--canvas) .monitor-row-mem")!.textContent).toBe("2.0 KB");
   });
 });

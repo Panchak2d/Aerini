@@ -29,8 +29,7 @@ function makeWfManager(overrides: Partial<WorkflowManager> = {}): WorkflowManage
   } as unknown as WorkflowManager;
 }
 
-// Waits one microtask turn so the async body of showVersionPanel (the
-// `await wfManager.getVersions()` at its top) has settled and rendered.
+// Lets the panel's pending version reads settle and render.
 async function flush(): Promise<void> {
   await Promise.resolve();
   await Promise.resolve();
@@ -346,5 +345,39 @@ describe("showVersionPanel — overlay lifecycle", () => {
 
     document.querySelector<HTMLButtonElement>(".popover-close")!.click();
     expect(document.getElementById("version-panel-overlay")).toBeNull();
+  });
+});
+
+describe("showVersionPanel — failures and limits", () => {
+  it("shows a load error instead of an empty history, and Try again reloads", async () => {
+    const getVersions = vi.fn().mockRejectedValueOnce(new Error("db locked")).mockResolvedValue([row("v1", "Snap")]);
+    await showVersionPanel(makeWfManager({ getVersions }), vi.fn());
+    await flush();
+    const body = document.querySelector(".version-panel-body")!;
+    expect(body.textContent).toContain("db locked");
+    expect(body.textContent).not.toContain("No saved versions yet");
+
+    body.querySelector<HTMLButtonElement>("button")!.click();
+    await flush();
+    expect(document.querySelectorAll(".version-item")).toHaveLength(1);
+  });
+
+  it("reports a saved snapshot when the capped list keeps the same length", async () => {
+    const toast = vi.fn();
+    const getVersions = vi.fn().mockResolvedValueOnce([row("v1", "Old")]).mockResolvedValue([row("v2", "New")]);
+    await showVersionPanel(makeWfManager({ getVersions, saveNamedVersion: vi.fn().mockResolvedValue(true) }), toast);
+    await flush();
+    document.querySelector<HTMLButtonElement>(".version-snapshot-btn")!.click();
+    await flush();
+    expect(toast).toHaveBeenCalledWith("✓ Snapshot saved", "success");
+  });
+
+  it("does not save while an input method is composing", async () => {
+    const wf = makeWfManager({ saveNamedVersion: vi.fn() });
+    await showVersionPanel(wf, vi.fn());
+    await flush();
+    const input = document.querySelector<HTMLInputElement>(".version-snapshot-input")!;
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true }));
+    expect(wf.saveNamedVersion).not.toHaveBeenCalled();
   });
 });

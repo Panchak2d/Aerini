@@ -1948,7 +1948,7 @@
       "input_schema": {
         "properties": {
           "mock_payload": {
-            "description": "Optional JSON payload to inject when running manually",
+            "description": "Optional JSON text this node outputs on every run of the workflow",
             "type": "string"
           }
         },

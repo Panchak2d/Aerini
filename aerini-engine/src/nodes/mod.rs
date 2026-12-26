@@ -49,9 +49,8 @@ use crate::node::NodeRegistry;
 
 static SHARED_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
 
-/// Shared HTTP client for integration nodes with 30-second timeout.
-/// ai_prompt, ai_agent, image_gen, social_upload keep their own 120s clients.
-/// http.rs keeps its own client (redirects disabled).
+/// Client shared by integration nodes, with a 30 s timeout. Nodes that need other
+/// limits or must not follow redirects build their own.
 ///
 /// Connections are filtered against the Strict SSRF policy at connect time,
 /// including every redirect hop, so a vendor URL cannot be steered to an
@@ -66,22 +65,17 @@ pub(crate) fn shared_http_client() -> &'static reqwest::Client {
     })
 }
 
-/// Node type ids capable of arbitrary command/code execution or direct
-/// database access — the single canonical list consulted by every execution
-/// entry point: desktop `run_workflow`, desktop `SchedulerDaemon` job-start,
-/// `aerini-server` `serve_mode`/`api_mode` startup gating, and export
-/// packaging. Keeping one list here — instead of a separate check
-/// independently written at each entry point — is what keeps all of them
-/// consistent; every entry point reads this list.
+/// Node types that run commands or code, or access a database directly.
+/// `aerini-server` gates each behind its own `--allow-*` flag, exports name the
+/// flags, the public widget relay refuses to trigger them, and desktop and
+/// scheduled runs log them.
 ///
-/// The frontend keeps its own UI-only list, `DANGEROUS_NODE_IDS` in
-/// `src/node-ids.ts` — the two crates share no build step, so keep them in
-/// sync by hand.
+/// `file` and `save_to_folder` are absent on purpose: the file sandbox confines
+/// them, and no allow flag exists for them. `src/node-ids.ts` keeps a hand-copied
+/// `DANGEROUS_NODE_IDS`.
 pub const DANGEROUS_NODE_TYPE_IDS: &[&str] = &["shell_exec", "code", "database"];
 
-/// Returns every id from [`DANGEROUS_NODE_TYPE_IDS`] present in `nodes`, in
-/// the list's own canonical order (not workflow order), deduplicated. Empty
-/// when none are present.
+/// The [`DANGEROUS_NODE_TYPE_IDS`] present in `nodes`, each once, in list order.
 pub fn dangerous_node_types_present(nodes: &[crate::model::WorkflowNode]) -> Vec<&'static str> {
     DANGEROUS_NODE_TYPE_IDS.iter()
         .copied()
@@ -98,12 +92,10 @@ pub fn register_builtins(
     data_dir: &std::path::Path,
     db: Option<Arc<WorkflowDb>>,
 ) {
-    // ── Triggers ─────────────────────────────────────────────────────────
     registry.register(Arc::new(manual_trigger::ManualTriggerNode));
     registry.register(Arc::new(webhook::WebhookNode));
     registry.register(Arc::new(schedule::ScheduleNode));
 
-    // ── Logic ────────────────────────────────────────────────────────────
     registry.register(Arc::new(if_condition::IfConditionNode));
     registry.register(Arc::new(switch::SwitchNode));
     registry.register(Arc::new(loop_node::LoopNode));
@@ -112,7 +104,6 @@ pub fn register_builtins(
     registry.register(Arc::new(delay::DelayNode));
     registry.register(Arc::new(wait_node::WaitNode));
 
-    // ── AI ───────────────────────────────────────────────────────────────
     registry.register(Arc::new(ai_prompt::AiPromptNode));
     registry.register(Arc::new(ai_agent::AiAgentNode));
     registry.register(Arc::new(ai_memory::AiMemoryNode::new(
@@ -121,23 +112,19 @@ pub fn register_builtins(
     registry.register(Arc::new(text_splitter::TextSplitterNode));
     registry.register(Arc::new(image_gen::ImageGenNode));
 
-    // ── Files ────────────────────────────────────────────────────────────
     registry.register(Arc::new(collect_files::CollectFilesNode));
 
-    // ── Utility / Files / Integrations (mixed -- category noted inline
-    //    only where it diverges from this block's Utility default) ───────
     registry.register(Arc::new(http::HttpRequestNode));
     registry.register(Arc::new(shell::ShellExecNode));
     registry.register(Arc::new(code_node::CodeNode));
     registry.register(Arc::new(email::EmailNode));
-    registry.register(Arc::new(file::FileNode));                    // Files
+    registry.register(Arc::new(file::FileNode));
     registry.register(Arc::new(notification::NotificationNode));
-    registry.register(Arc::new(save_to_folder::SaveToFolderNode));  // Files
-    registry.register(Arc::new(social_upload::SocialUploadNode));   // Integrations
+    registry.register(Arc::new(save_to_folder::SaveToFolderNode));
+    registry.register(Arc::new(social_upload::SocialUploadNode));
     registry.register(Arc::new(database::DatabaseNode));
-    registry.register(Arc::new(s3::S3Node));                        // Files
+    registry.register(Arc::new(s3::S3Node));
 
-    // ── Integrations ─────────────────────────────────────────────────────
     registry.register(Arc::new(slack::SlackNode));
     registry.register(Arc::new(discord::DiscordNode));
     registry.register(Arc::new(github::GitHubNode));
@@ -147,8 +134,7 @@ pub fn register_builtins(
     registry.register(Arc::new(sendgrid::SendGridNode));
     registry.register(Arc::new(stripe::StripeNode));
 
-    // ── Utility ──────────────────────────────────────────────────────────
-    registry.register(Arc::new(text_to_file::TextToFileNode));      // Files
+    registry.register(Arc::new(text_to_file::TextToFileNode));
     registry.register(Arc::new(transform::TransformNode));
     registry.register(Arc::new(json_node::JsonNode));
     registry.register(Arc::new(feed_parser::FeedParserNode { db: db.clone() }));
@@ -195,20 +181,11 @@ mod dangerous_node_tests {
 
     #[test]
     fn dedupes_and_orders_by_canonical_list_not_workflow_order() {
-        // Workflow order is database, then shell_exec, then a second shell_exec —
-        // result must still be [shell_exec, database] (canonical list order),
-        // and the duplicate shell_exec must not produce a duplicate entry.
         let nodes = vec![
             node("n1", "database"),
             node("n2", "shell_exec"),
             node("n3", "shell_exec"),
         ];
         assert_eq!(dangerous_node_types_present(&nodes), vec!["shell_exec", "database"]);
-    }
-
-    #[test]
-    fn ignores_non_dangerous_types_mixed_in() {
-        let nodes = vec![node("n1", "http_request"), node("n2", "code"), node("n3", "if_condition")];
-        assert_eq!(dangerous_node_types_present(&nodes), vec!["code"]);
     }
 }

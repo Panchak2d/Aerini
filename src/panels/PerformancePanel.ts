@@ -11,8 +11,6 @@ import { formatBytes } from "../mem-summary";
 import { formatDuration } from "../monitor-helpers";
 import { isTauri } from "../utils";
 
-
-
 const GRAPH_W = 100;
 const GRAPH_H = 40;
 
@@ -38,9 +36,7 @@ export function buildGraphSvg(history: HistorySample[], markers: GraphMarkers = 
   }
   const spanB = Math.max(1, maxB - minB);
 
-  // Clamped: history-derived points are always in-range by construction,
-  // but peak/baseline come from separate report fields — clamp defensively
-  // rather than assume they can never drift outside [minB, maxB].
+  // Peak and baseline are separate report fields and may fall outside the history's range.
   const xOf = (atMs: number) => Math.min(GRAPH_W, Math.max(0, ((atMs - minAt) / spanAt) * GRAPH_W));
   const yOf = (bytes: number) => Math.min(GRAPH_H, Math.max(0, GRAPH_H - ((bytes - minB) / spanB) * GRAPH_H));
 
@@ -53,8 +49,8 @@ export function buildGraphSvg(history: HistorySample[], markers: GraphMarkers = 
   const baselineSvg = markers.baselineBytes === undefined ? "" :
     `<line class="perf-graph-baseline" x1="0" y1="${yOf(markers.baselineBytes).toFixed(2)}" x2="${GRAPH_W}" y2="${yOf(markers.baselineBytes).toFixed(2)}"/>`;
 
-  const peakHtml = (markers.peakBytes === undefined || markers.peakAtMs === undefined) ? "" :
-    `<div class="perf-graph-peak" style="left:${(xOf(markers.peakAtMs) / GRAPH_W * 100).toFixed(2)}%;top:${(yOf(markers.peakBytes) / GRAPH_H * 100).toFixed(2)}%"></div>`;
+  const peakSvg = (markers.peakBytes === undefined || markers.peakAtMs === undefined) ? "" :
+    `<svg class="perf-graph-marks"><circle class="perf-graph-peak" r="3" cx="${(xOf(markers.peakAtMs) / GRAPH_W * 100).toFixed(2)}%" cy="${(yOf(markers.peakBytes) / GRAPH_H * 100).toFixed(2)}%"/></svg>`;
 
   return `<div class="perf-graph-inner">
     <div class="perf-graph-axis">
@@ -70,15 +66,11 @@ export function buildGraphSvg(history: HistorySample[], markers: GraphMarkers = 
         ${baselineSvg}
         <polyline class="perf-graph-line" points="${points}"/>
       </svg>
-      ${peakHtml}
+      ${peakSvg}
     </div>
   </div>`;
 }
 
-// PerfStatus ("running"/"success"/"failed") has no "stopped" analog in
-// bg-job-status--*'s family ("running"/"done"/"failed"/"stopped") — this
-// maps the two vocabularies onto the shared class family instead of
-// forking a new one; "stopped" is simply never reached from here.
 const STATUS_LABEL: Record<PerfStatus, string> = { running: "Running", success: "Success", failed: "Failed" };
 const STATUS_CLASS: Record<PerfStatus, string> = { running: "running", success: "done", failed: "failed" };
 
@@ -105,16 +97,11 @@ export function initPerformancePanel(wfManager: WorkflowManager): { refresh: () 
   }
 
   if (!isTauri()) {
-    // No Rust backend to ask in plain-browser dev mode — same convention
-    // initMemChip uses: an inert, explanatory empty state, not a panel
-    // that silently never renders.
     empty.textContent = "Performance monitoring — desktop app only";
     return { refresh: () => {} };
   }
 
-  // Backing store for the hover tooltip below — graphEl's own children are
-  // fully replaced on every render(), so the mousemove listener is bound
-  // once to the stable parent and reads this instead of stale closures.
+  // render() replaces graphEl's children, so the hover listener stays on graphEl and reads this.
   let lastHistory: HistorySample[] = [];
 
   function render(report: PerformanceReport | null): void {
@@ -131,8 +118,6 @@ export function initPerformancePanel(wfManager: WorkflowManager): { refresh: () 
     dot!.className = `bg-job-dot bg-job-dot--${cls}`;
     statusEl!.className = `bg-job-status bg-job-status--${cls}`;
     statusEl!.textContent = STATUS_LABEL[report.status];
-    // Not currently running — note this is showing a past run, not a live
-    // one, same tone as initMemChip's own post-run fallback (statusbar-fields.ts).
     idleNoteEl!.hidden = report.status === "running";
 
     currentEl!.textContent  = formatBytes(report.final_bytes);
@@ -140,10 +125,7 @@ export function initPerformancePanel(wfManager: WorkflowManager): { refresh: () 
     baselineEl!.textContent = formatBytes(report.baseline_bytes);
     averageEl!.textContent  = formatBytes(report.average_bytes);
     minimumEl!.textContent  = formatBytes(report.minimum_bytes);
-    // delta_bytes is signed (a run can end below its own baseline) —
-    // formatBytes' tier-selection assumes a non-negative count (every
-    // other caller only ever passes one), so a negative value must be
-    // sign-split before going through it, not passed through directly.
+    // delta_bytes is signed and formatBytes takes a non-negative count.
     const sign = report.delta_bytes < 0 ? "-" : "+";
     deltaEl!.textContent = `${sign}${formatBytes(Math.abs(report.delta_bytes))}`;
 
@@ -177,11 +159,7 @@ export function initPerformancePanel(wfManager: WorkflowManager): { refresh: () 
 
     tooltipEl!.textContent = `${formatDuration(nearest.at_ms - minAt)} — ${formatBytes(nearest.bytes)}`;
     tooltipEl!.hidden = false;
-    // left is a % of #perf-graph itself (the tooltip's positioning
-    // context — see index.html), not of .perf-graph-plot alone, so the
-    // plot's own offset within that box (the axis-label column's width)
-    // has to be added back in, in the same units, or the tooltip drifts
-    // left of the cursor by exactly that column's width.
+    // The tooltip is positioned against graphEl, so add the axis column's width.
     const wrapRect = graphEl.getBoundingClientRect();
     if (wrapRect.width > 0) {
       const leftPx = (plotRect.left - wrapRect.left) + frac * plotRect.width;
