@@ -176,7 +176,7 @@ libc = "0.2"
 # connection on the caller's tokio runtime; "proxy" enables zbus::proxy, which zbus 6 no
 # longer builds without it.
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "6.2", default-features = false, features = ["tokio", "proxy"] }
+zbus = { version = "6.9", default-features = false, features = ["tokio", "proxy"] }
 
 [dev-dependencies]
 tokio = { version = "1.0", features = ["test-util"] }

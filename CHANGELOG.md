@@ -7,6 +7,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) — versioning:
 ## [Unreleased]
 
 ### Security
+- Dependencies: Aerini's own `zbus` 6 → 6.9.0 (RUSTSEC-2026-0724 — on Linux, a message from another D-Bus peer could cut the app's session-bus connection). The older copies used by the keychain and file-opener libraries have no fixed release yet.
 - Dependencies: `tao` 0.37.1 → 0.37.2 (RUSTSEC-2026-0717 — on Linux and the BSDs, asking for a window's display handle when no X11 display could be opened was undefined behaviour and crashed the desktop app).
 - SSRF: Postgres Database connections now dial the address Aerini checked in every TLS mode, including `verify-full`, while the host name is still used for the certificate check and sent as the TLS server name. This closes the DNS-rebinding gap for Postgres, and services that route by server name now work without `verify-full`. A `?hostaddr=` in the URL is checked and is the address dialled, and a `PGHOSTADDR` environment variable does not override the checked address. MySQL is unchanged.
 - Dependencies: the official Docker image now runs on `distroless/cc-debian13` instead of `cc-debian12`. Regular Debian 12 security support has ended, so the glibc, libstdc++ and OpenSSL in the image would have stopped receiving fixes. The image is still pinned by digest, still runs as the non-root user and still bundles the same Node.js binary.
