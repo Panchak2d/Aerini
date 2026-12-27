@@ -27,4 +27,9 @@ ignore = [
     "RUSTSEC-2026-0441",
     # RUSTSEC-2026-0543: chrono unmaintained. No patched version exists; chrono is a direct dependency.
     "RUSTSEC-2026-0543",
+    # RUSTSEC-2026-0724: a D-Bus message with an unknown header field makes zbus stop reading its
+    # connection (denial of service by another local peer). Fixed only in zbus 6.9.0, which Aerini's
+    # own dependency uses. The older copies come from keyring 3 (zbus 4) and tauri-plugin-opener
+    # (zbus 5); remove this once neither resolves below 6.9.0.
+    "RUSTSEC-2026-0724",
 ]
