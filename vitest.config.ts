@@ -9,6 +9,7 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["src/__tests__/**/*.test.ts"],
+    setupFiles: ["src/__tests__/setup.ts"],
     // Node 25+ ships a built-in `localStorage` global on by default
     // (nodejs/node#57666) that, without --localstorage-file, resolves to
     // undefined and shadows jsdom's own localStorage in files using the

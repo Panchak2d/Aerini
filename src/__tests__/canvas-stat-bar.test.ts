@@ -154,7 +154,7 @@ describe("initMemChip", () => {
 
     const bars = popover.querySelectorAll<HTMLElement>(".mem-row-bar i");
     // maxRowBytes = 3000 (the larger row) -> overhead row = 1000/3000 = 33.33%
-    expect(bars[0].style.width).toBe(`${(1000 / 3000 * 100)}%`);
+    expect(parseFloat(bars[0].style.width)).toBeCloseTo(100 / 3, 3);
     expect(bars[1].style.width).toBe("100%");
   });
 

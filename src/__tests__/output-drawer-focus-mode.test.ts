@@ -12,7 +12,7 @@ beforeAll(() => {
 });
 
 function buildDom(bodyClass: string): void {
-  document.head.innerHTML = `<style>${baseCss}\n${workspaceCss}</style>`;
+  document.head.innerHTML = `<style>${baseCss}\n${workspaceCss}\n:root{--sidebar-w:248px}</style>`;
   document.body.className = bodyClass;
   document.body.innerHTML = `<div id="output-drawer"></div>`;
 }
@@ -21,7 +21,7 @@ describe("#output-drawer left/right offset under focus mode", () => {
   it("baseline (not focus mode): left is keyed to --sidebar-w, right is 0 as before", () => {
     buildDom("");
     const drawer = document.getElementById("output-drawer")!;
-    expect(getComputedStyle(drawer).left).toBe("var(--sidebar-w)");
+    expect(getComputedStyle(drawer).left).toBe("248px");
     expect(getComputedStyle(drawer).right).toBe("0px");
   });
 
@@ -35,7 +35,7 @@ describe("#output-drawer left/right offset under focus mode", () => {
   it("panel-open is inert (ERROR-RECOVERY): with or without focus mode, it no longer affects the drawer's offset", () => {
     buildDom("panel-open");
     const idle = document.getElementById("output-drawer")!;
-    expect(getComputedStyle(idle).left).toBe("var(--sidebar-w)");
+    expect(getComputedStyle(idle).left).toBe("248px");
     expect(getComputedStyle(idle).right).toBe("0px");
 
     buildDom("focus-mode panel-open");
