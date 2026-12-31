@@ -15,7 +15,7 @@
 //   - Request timeouts scale with the amount of data sent.
 //   - The node fails when no file was uploaded. When some files uploaded and
 //     others failed, it succeeds and lists the failures in `errors`.
-//   - OAuth is handled by oauth_listener on fixed port 42069.
+//   - Sign-in and token storage are handled by oauth_listener.
 //
 // Endpoints:
 //   YouTube:   POST https://www.googleapis.com/upload/youtube/v3/videos
@@ -383,7 +383,10 @@ impl Node for SocialUploadNode {
             Err(e) => return NodeOutput::failure(e),
         };
 
-        let tokens = match oauth_listener::get_tokens(plan.platform.key(), &plan.client_id, &plan.client_secret).await {
+        let allow_sign_in = !input.context.metadata.get(oauth_listener::SIGN_IN_DISABLED_KEY)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let tokens = match oauth_listener::get_tokens(plan.platform.key(), &plan.client_id, &plan.client_secret, allow_sign_in).await {
             Ok(t) => t,
             Err(e) => return NodeOutput::failure(e),
         };
@@ -1609,10 +1612,8 @@ mod tests {
         assert_eq!(err.message, "a.mp4: m because do this");
     }
 
-    /// Minimal hand-rolled `Subscriber` that records every event's fields as
-    /// one `"name=value "`-pair string per event. `aerini-engine` depends on
-    /// `tracing` (Cargo.toml:56) but not `tracing-subscriber`, so this avoids
-    /// adding a dev-dependency just to capture a `warn!` line in a test.
+    /// Records each event's fields as one `"name=value "` string, which avoids a
+    /// `tracing-subscriber` dev-dependency.
     #[derive(Default)]
     struct CapturingSubscriber {
         events: Arc<Mutex<Vec<String>>>,
@@ -1644,9 +1645,6 @@ mod tests {
         }
     }
 
-    // The bug this guard exists for: a publish session dropped before
-    // disarm() runs (workflow cancellation, panic, early return) must leave
-    // a trail, since TikTok has no abort endpoint to call instead.
     #[test]
     fn publish_id_guard_warns_on_drop_when_not_disarmed() {
         let subscriber = CapturingSubscriber::default();

@@ -752,19 +752,11 @@ pub async fn run(cfg: ServerConfig) {
         health_url = %format!("http://{addr}/api/health"),
         "Aerini Server started in API mode"
     );
-    // In API mode any token holder with 'write' scope can submit workflows with
-    // HTTP Request nodes pointing at attacker-controlled domains. HTTP Request,
-    // AI, integration, Redis, Send Email, S3 and plugin HTTP re-check the address
-    // when they connect; Postgres and MySQL connections are only checked
-    // beforehand, which leaves a DNS rebinding window that needs a
-    // network-level egress firewall (or sslmode=verify-full / VERIFY_IDENTITY).
-    // See docs/guide/security.md for recommended iptables/nftables rules.
     tracing::warn!(
         "API mode active: HTTP Request nodes are available to all token holders with 'write' scope. \
-         HTTP Request, AI, integration, Redis, Send Email, S3 and plugin HTTP check addresses when they \
-         connect, but Postgres and MySQL connections are only checked before they \
-         connect, so DNS rebinding can bypass that check unless the URL uses sslmode=verify-full \
-         (Postgres) or ssl-mode=VERIFY_IDENTITY (MySQL). Configure a network-level egress firewall to block \
+         Outbound nodes and plugin HTTP connect to the addresses they checked, except MySQL URLs \
+         with ssl-mode=VERIFY_IDENTITY: those are only checked before they connect, so DNS rebinding \
+         can bypass that check. Configure a network-level egress firewall to block \
          connections to private, loopback, link-local, and cloud metadata ranges \
          (e.g. 169.254.169.254). See docs/guide/security.md for details."
     );

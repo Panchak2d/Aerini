@@ -1,14 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { NODE_IDS } from "../node-ids";
 import type { CanvasNode } from "../canvas/Node";
-import { mountExpressionUi } from "./expression-field";
+import { disposeExpressionUi, mountExpressionUi } from "./expression-field";
 import { blankRequiredFields } from "../validation";
 import { dataSwitchEligible, isDataValue } from "../data-switch";
 import { describeModelFetchError, type OllamaTarget } from "../ipc/providers";
 import { mountOllamaModelControl } from "../ollama-model-control";
 import { renderToolBuilderField } from "./tool-builder";
+import { isImeKey } from "../utils";
 import {
-  mk, mkSection, mkField, mkCustomSelect, CRON_PRESETS,
+  mk, mkSection, mkField, mkCustomSelect, bindNumberInput, CRON_PRESETS,
   type ExtensionContext, type NodeConfigExtension,
 } from "../node-configs/popover-utils";
 
@@ -19,41 +20,23 @@ export interface PropSchema {
   minimum?: number;
   maximum?: number;
   maxLength?: number;
-  /** Opts a field into the credential picker. `true` for no type constraint,
-   *  or an object naming the cred_type ("api_key" | "bearer" | "basic" |
-   *  "oauth" | "other") to filter the saved-credential picker to that type.
-   *  `inline: true` also keeps a direct-entry box under the picker, for a
-   *  field a user may type into instead of saving a credential. */
+  /** Credential picker. `true` takes any type; `cred_type` ("api_key", "bearer", "basic",
+   *  "oauth" or "other") filters the list; `inline` keeps a direct-entry box under it. */
   "x-aerini-credential"?: true | { cred_type?: string; inline?: boolean };
-  /** Opts a field into the model-discovery picker: a "Fetch Models" button
-   *  that calls `ExtensionContext.fetchModels` and offers the result as a
-   *  dropdown alongside the normal free-text input. Same shape as
-   *  `x-aerini-credential` above — a schema flag, not a bespoke field type. */
+  /** Adds "Fetch Models" beside the free-text input. */
   "x-aerini-model-picker"?: true;
-  /** Item shape for `type: "array"` fields — JSON Schema's own `items`
-   *  keyword. Only `type`/`enum` are read; array-of-object fields (e.g.
-   *  Collect Files' `sources`) aren't rendered generically and must stay
-   *  in `CUSTOM_UI_KEYS` (lifecycle.ts) with a bespoke node-configs
-   *  extension instead. */
+  /** Only `type` and `enum` are read. Arrays of objects need their own node-configs
+   *  extension and an entry in CUSTOM_UI_KEYS (lifecycle.ts). */
   items?: { type?: string; enum?: string[] };
-  /** Opts a string field into a native file/folder picker button alongside
-   *  the normal free-text input — same "schema flag, not a bespoke field
-   *  type" shape as the two above. Any plugin or built-in node can set
-   *  this on its own schema; nothing node-id-specific is needed on the
-   *  host side to support a new one. */
   "x-aerini-path-picker"?: "file" | "directory" | "file-or-directory";
-  /** Renders a string field as a multi-line text box. Use it for a field
-   *  holding JSON or long text whose name is not in `MULTILINE_KEYS` — the
-   *  flag is per schema, so another node's field of the same name is not
-   *  affected. */
+  /** Multi-line box for a field whose name is not in `MULTILINE_KEYS`. */
   "x-aerini-multiline"?: true;
-  /** Renders a string field holding a JSON array of tool definitions as a
-   *  form (name, description, typed parameters) with an always-available
-   *  "Edit as JSON" switch. The stored value stays the same JSON text; a value
-   *  the form cannot show without loss opens in the raw editor untouched. */
+  /** Form editor over a JSON array of tool definitions, with a raw JSON mode. */
   "x-aerini-tool-builder"?: true;
+  "x-aerini-primary-input"?: boolean;
 }
 
+const NO_CREDENTIAL = "— none —";
 const CREDENTIAL_KEYS = new Set(["api_key", "password"]);
 export const AI_NODE_IDS: Set<string> = new Set([NODE_IDS.AI_PROMPT, NODE_IDS.AI_AGENT, NODE_IDS.IMAGE_GEN]);
 const OLLAMA_NODE_IDS: Set<string> = new Set([NODE_IDS.AI_PROMPT, NODE_IDS.AI_AGENT]);
@@ -82,10 +65,7 @@ function credentialFieldInfo(key: string, prop: PropSchema): CredentialFieldInfo
   return null;
 }
 
-/** All keys in a node's schema that should be treated as credential fields —
- *  the legacy bare `api_key`/`password` names plus anything opted in via
- *  `x-aerini-credential`. Used both to exclude these from the generic config
- *  field loop and to drive the Connection section's picker(s). */
+/** Schema keys edited by the Connection section instead of the generic field loop. */
 export function getCredentialFieldKeys(props: Record<string, PropSchema>): Set<string> {
   const keys = new Set<string>();
   for (const [key, prop] of Object.entries(props)) {
@@ -93,10 +73,6 @@ export function getCredentialFieldKeys(props: Record<string, PropSchema>): Set<s
   }
   return keys;
 }
-
-
-
-// ── Label formatter ───────────────────────────────────────────────────────────
 
 function formatLabel(key: string): string {
   const OVERRIDES: Record<string, string> = {
@@ -118,23 +94,10 @@ function formatLabel(key: string): string {
     .replace(/\bSmtp\b/g, "SMTP").replace(/\bApi\b/g, "API");
 }
 
-/** Capitalizes a free-text Advanced Provider value for display (e.g.
- *  "anthropic" -> "Anthropic"). Provider metadata is a plain text field
- *  (CredentialPanel), not a fixed enum, so this can't map through a lookup
- *  table — don't replace it with one, it needs to work for any string a
- *  user typed. */
+/** Provider is free text the user typed, so it cannot go through a lookup table. */
 function formatProviderLabel(provider: string): string {
   return provider.charAt(0).toUpperCase() + provider.slice(1);
 }
-
-/** True when the schema marks this property as the node's main input (`x-aerini-primary-input`). */
-function isPrimaryInput(prop: PropSchema): boolean {
-  return (prop as unknown as Record<string, unknown>)["x-aerini-primary-input"] === true;
-}
-
-// ── Per-field sub-renderers ───────────────────────────────────────────────────
-// These are the named functions for each field type. Each is also the target
-// of the FIELD_RENDERERS dispatch table below (where applicable).
 
 function renderTextField(
   key: string, prop: PropSchema, cur: string,
@@ -145,9 +108,7 @@ function renderTextField(
   inp.type = "text"; inp.value = cur;
   inp.placeholder = prop.description ? prop.description + " · {{ for data" : "Value or {{ for data";
   inp.autocomplete = "off"; inp.spellcheck = false;
-  // Only constrains a literal value typed directly — an {{expression}} in this
-  // same input isn't evaluated here, so it can still resolve past this cap at
-  // execution time. Server-side enforcement is the real backstop.
+  // Caps typed text only; an expression can still resolve longer.
   if (prop.maxLength !== undefined) inp.maxLength = prop.maxLength;
   inp.addEventListener("input", () => { node.data.config[key] = inp.value; onChange(); syncRequired(); });
 
@@ -156,24 +117,14 @@ function renderTextField(
     const wrap = document.createElement("div");
     wrap.className = "field-expr-wrap";
     wrap.appendChild(inp);
-    mountExpressionUi(inp, wrap, node, canvasEl, isPrimaryInput(prop), key);
+    mountExpressionUi(inp, wrap, node, canvasEl, prop["x-aerini-primary-input"] === true, key);
     return wrap;
   }
   return inp;
 }
 
-/** Model field with discovery. Always renders the normal free-text input
- *  (identical to `renderTextField`, `{{ }}` expression button included) —
- *  that control is what actually gets saved and is never disabled or
- *  hidden. "Fetch Models" is a convenience layer on top: on success it
- *  offers a dropdown of discovered ids that writes into the same field; on
- *  any failure it leaves the text field exactly as it was, with only the
- *  button's own label giving transient feedback. Requires `ctx.fetchModels`
- *  (see `ExtensionContext`) — if a node schema sets `x-aerini-model-picker`
- *  without wiring that hook, this silently degrades to a plain text field,
- *  same fallback logic as a fetch failure. On AI Prompt and AI Agent it
- *  also mounts the Ollama pull/delete control under the button, which
- *  re-runs the fetch after it changes what the server has installed. */
+/** The text input stays the stored value; "Fetch Models" only offers ids to write into it,
+ *  so a failed fetch never blocks typing. AI Prompt and AI Agent also get Ollama pull/delete. */
 function renderModelPickerField(
   key: string, prop: PropSchema, cur: string,
   node: CanvasNode, canvasEl: HTMLCanvasElement,
@@ -226,11 +177,10 @@ function renderModelPickerField(
       hint.textContent = `${models.length} model${models.length === 1 ? "" : "s"} found — select one, or keep typing above.`;
       listSlot.appendChild(hint);
 
-      // Read live, not the `cur` this closure was built with — the user
-      // may have edited the text field since this control was rendered.
-      const liveValue = String((node.data.config as Record<string, unknown>)[key] ?? "");
+      // Read live: the text field may have changed since render.
+      const liveValue = String(node.data.config[key] ?? "");
       listSlot.appendChild(mkCustomSelect(models, liveValue, (v) => {
-        (node.data.config as Record<string, unknown>)[key] = v;
+        node.data.config[key] = v;
         const input = wrap.querySelector<HTMLInputElement>("input");
         if (input) input.value = v;
         onChange(); syncRequired();
@@ -239,18 +189,13 @@ function renderModelPickerField(
       fetchBtn.textContent = FETCH_LABEL;
     } catch (err) {
       if (seq !== fetchSeq) return;
-      // The free-text field above is untouched and fully usable either way.
-      // The button's own label gives brief feedback; the reason
-      // (missing/bad key, SSRF block, network error, ...) is shown
-      // underneath, because "couldn't fetch" alone does not tell a missing
-      // API key apart from an unreachable server.
       fetchBtn.textContent = "Couldn't fetch — try again";
       listSlot.innerHTML = "";
       const errHint = document.createElement("div");
       errHint.className = "config-hint config-hint-warn";
       errHint.textContent = describeModelFetchError(err);
       listSlot.appendChild(errHint);
-      setTimeout(() => { fetchBtn.textContent = FETCH_LABEL; }, 2500);
+      setTimeout(() => { if (seq === fetchSeq) fetchBtn.textContent = FETCH_LABEL; }, 2500);
     } finally {
       if (seq === fetchSeq) fetchBtn.disabled = false;
     }
@@ -278,35 +223,18 @@ function renderModelPickerField(
   return wrap;
 }
 
-/** Ollama's default port — the one local backend with its own sidebar
- *  preset template, so it's the sane one-click default. Any other local
- *  server (LM Studio, vLLM, llama.cpp, ...) still just needs its own URL
- *  typed in; this never overwrites a value the user already entered. */
 const OLLAMA_DEFAULT_BASE_URL = "http://localhost:11434/v1";
 
-/** Base URL field for AI nodes only. `local` has no cloud default by
- *  design (records.rs: "user-supplied only; no cloud default" — there's no
- *  single sensible port across Ollama/LM Studio/vLLM/etc.), so a blank
- *  Base URL under Provider "local" resolves to an empty string and both
- *  Fetch Models and the node itself fail immediately. That's correct
- *  behavior, but the generic field's placeholder ("Leave blank for
- *  provider default") actively told users to do the one thing guaranteed
- *  to break it. This swaps in a concrete example and a one-click fill for
- *  the common case once Provider is actually "local" — free-text entry
- *  underneath is untouched, so any other local server still works exactly
- *  as before. */
+/** Provider "local" has no default URL (records.rs), so offer the Ollama one. */
 function renderBaseUrlField(
   key: string, prop: PropSchema, cur: string,
   node: CanvasNode, canvasEl: HTMLCanvasElement,
   onChange: () => void, syncRequired: () => void,
 ): HTMLElement {
   const field = renderTextField(key, prop, cur, node, canvasEl, onChange, syncRequired);
-  const provider = String((node.data.config as Record<string, unknown>)["provider"] ?? "");
+  const provider = String(node.data.config["provider"] ?? "");
   if (provider !== "local") return field;
 
-  // base_url is never enum/number-typed, so renderTextField above always
-  // wraps it in a container (see the branch at the bottom of that
-  // function) — a bare `<input>` return isn't reachable here.
   const inp = field.querySelector<HTMLInputElement>("input");
   if (inp) inp.placeholder = `e.g. ${OLLAMA_DEFAULT_BASE_URL} (Ollama)`;
 
@@ -344,24 +272,17 @@ function renderNumberField(
   inp.type = "number"; inp.autocomplete = "off";
   inp.value = String(node.data.config[key] ?? "");
   inp.placeholder = prop.description ?? "";
-  if (prop.minimum !== undefined) inp.min = String(prop.minimum);
-  if (prop.maximum !== undefined) inp.max = String(prop.maximum);
-  inp.addEventListener("input", () => {
-    const v = parseFloat(inp.value);
-    if (Number.isNaN(v)) {
-      // Field cleared — remove key rather than storing "" which would
-      // be passed as a string to Rust and fail deserialization.
-      delete node.data.config[key];
-    } else {
-      node.data.config[key] = v;
-    }
+  bindNumberInput(inp, prop.minimum, prop.maximum, (v) => {
+    // A stored "" would reach the engine as a string and fail to deserialize.
+    if (v === undefined) delete node.data.config[key];
+    else node.data.config[key] = v;
     onChange(); syncRequired();
-  });
+  }, () => node.data.config[key]);
   return inp;
 }
 
 function renderBoolField(
-  key: string, _prop: PropSchema,
+  key: string,
   node: CanvasNode, onChange: () => void, syncRequired: () => void,
 ): HTMLElement {
   const wrap = document.createElement("label");
@@ -370,8 +291,7 @@ function renderBoolField(
   const cb = mk<HTMLInputElement>("input");
   cb.type = "checkbox";
   cb.className = "ui-check";
-  // Treat any truthy stored value as checked. Rust serializes booleans as
-  // true/false; stored strings "true"/"1" are also accepted for robustness.
+  // A hand-edited file may hold the boolean as "true" or 1.
   const stored = node.data.config[key];
   cb.checked = stored === true || stored === "true" || stored === 1 || stored === "1";
 
@@ -384,28 +304,15 @@ function renderBoolField(
   return wrap;
 }
 
-/** Capitalizes one array-enum option for display (e.g. "created" ->
- *  "Created"). Options are short fixed identifiers from the schema, not
- *  free text, so a simple capitalize is enough — no lookup table needed. */
 function formatEnumOption(value: string): string {
   return value.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
 }
 
-/** Reads a config value as a string array, dropping anything that isn't a
- *  string. Used by both array renderers below instead of trusting
- *  whatever shape happens to already be stored — a value saved before
- *  this renderer existed (or edited by hand in an exported workflow file)
- *  might not be an array at all. */
 function currentStringArray(node: CanvasNode, key: string): string[] {
   const v = node.data.config[key];
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
 }
 
-/** Fixed set of options (`prop.items.enum`) as a checkbox group — one
- *  checkbox per option, config value is the list of checked ones in the
- *  schema's own order. A `<fieldset>`/`<legend>` pair gives the group a
- *  name for assistive tech without repeating the visible label `mkField`
- *  already renders above it (the legend is screen-reader-only). */
 function renderArrayEnumField(
   key: string, options: string[],
   node: CanvasNode, onChange: () => void, syncRequired: () => void,
@@ -430,9 +337,7 @@ function renderArrayEnumField(
     cb.addEventListener("change", () => {
       const next = new Set(currentStringArray(node, key));
       if (cb.checked) next.add(opt); else next.delete(opt);
-      // Filter the schema's own option list rather than building from
-      // `next` directly, so stored order always matches the schema's
-      // order regardless of which boxes were (un)checked in what sequence.
+      // Stored in schema order, not in the order the boxes were ticked.
       node.data.config[key] = options.filter(o => next.has(o));
       onChange(); syncRequired();
     });
@@ -448,11 +353,6 @@ function renderArrayEnumField(
   return fieldset;
 }
 
-/** Free-form string array (no fixed `items.enum`) as a chip list: existing
- *  values shown as removable chips, a text input + Add button (or Enter)
- *  appends a new one. Mirrors save-to-folder-config.ts's subfolder list —
- *  re-render the whole chip row on every add/remove rather than patching
- *  the DOM in place, same as that list does. */
 function renderArrayStringListField(
   key: string,
   node: CanvasNode, onChange: () => void, syncRequired: () => void,
@@ -517,7 +417,7 @@ function renderArrayStringListField(
     addInp.value = "";
   };
   addInp.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") { e.preventDefault(); commit(); }
+    if (e.key === "Enter" && !isImeKey(e)) { e.preventDefault(); commit(); }
   });
 
   const addBtn = document.createElement("button");
@@ -533,13 +433,6 @@ function renderArrayStringListField(
   return wrap;
 }
 
-/** Dispatches a `type: "array"` field to whichever of the two renderers
- *  above fits its `items` shape. Array-of-object fields (`items.type ===
- *  "object"`, e.g. Collect Files' `sources`) are deliberately not handled
- *  here — those already get a bespoke node-configs extension via
- *  CUSTOM_UI_KEYS and must stay there; this function is never reached for
- *  them (see renderField's dispatch order) and doesn't try to guess a
- *  generic UI for an arbitrary object shape. */
 function renderArrayField(
   key: string, prop: PropSchema,
   node: CanvasNode, onChange: () => void, syncRequired: () => void,
@@ -549,14 +442,6 @@ function renderArrayField(
     : renderArrayStringListField(key, node, onChange, syncRequired);
 }
 
-/** Augments a normal text field with one or two native picker buttons
- *  (Tauri's file-dialog plugin — same `dialog:allow-open` capability
- *  save-to-folder-config.ts's folder picker already uses). The text field
- *  underneath is still what's actually saved and still fully editable by
- *  hand; a picked path just fills it in, the same "convenience layer over
- *  the real control" shape renderModelPickerField uses. Native pickers
- *  can't offer "file or folder" as a single dialog, so `"file-or-directory"`
- *  renders both buttons rather than guessing which one the author wants. */
 function renderPathPickerField(
   key: string, prop: PropSchema, cur: string,
   node: CanvasNode, canvasEl: HTMLCanvasElement,
@@ -569,6 +454,7 @@ function renderPathPickerField(
 
   const row = document.createElement("div");
   row.className = "path-picker-row";
+  const problem = mkProblem();
 
   const addPickBtn = (label: string, command: "pick_file_dialog" | "pick_folder_dialog") => {
     const btn = document.createElement("button");
@@ -577,13 +463,19 @@ function renderPathPickerField(
     btn.textContent = label;
     btn.addEventListener("click", async () => {
       btn.disabled = true;
-      const picked = await invoke<string | null>(command).catch(() => null);
-      btn.disabled = false;
-      if (picked) {
+      problem.hidden = true;
+      try {
+        const picked = await invoke<string | null>(command);
+        if (!picked) return;
         node.data.config[key] = picked;
         const input = wrap.querySelector<HTMLInputElement>("input[type='text']");
         if (input) input.value = picked;
         onChange(); syncRequired();
+      } catch (err) {
+        problem.textContent = `Could not open the dialog: ${String(err)}`;
+        problem.hidden = false;
+      } finally {
+        btn.disabled = false;
       }
     });
     row.appendChild(btn);
@@ -593,7 +485,7 @@ function renderPathPickerField(
   if (mode === "file" || mode === "file-or-directory") addPickBtn("Choose File…", "pick_file_dialog");
   if (mode === "directory" || mode === "file-or-directory") addPickBtn("Choose Folder…", "pick_folder_dialog");
 
-  wrap.appendChild(row);
+  wrap.append(row, problem);
   return wrap;
 }
 
@@ -641,6 +533,18 @@ function renderCronField(
 const MULTILINE_KEYS = ["body", "command", "prompt", "system", "condition",
   "mock_payload", "cases", "mappings", "content", "code", "goal", "tools", "context"];
 
+const CODE_FILE_MAX_BYTES = 1024 * 1024;
+const TAB_INDENTS_HINT = "Tab indents. Press Ctrl+M to make Tab move to the next control.";
+const TAB_MOVES_HINT = "Tab moves to the next control. Press Ctrl+M to indent with Tab again.";
+
+function mkProblem(): HTMLElement {
+  const el = document.createElement("div");
+  el.className = "config-hint config-hint-warn";
+  el.setAttribute("role", "alert");
+  el.hidden = true;
+  return el;
+}
+
 function renderMultilineField(
   key: string, prop: PropSchema, cur: string,
   node: CanvasNode, canvasEl: HTMLCanvasElement,
@@ -655,81 +559,76 @@ function renderMultilineField(
   ta.placeholder = prop.description ?? "";
   if (key === "code") ta.className = "code-editor";
   ta.addEventListener("input", () => { node.data.config[key] = ta.value; onChange(); syncRequired(); });
-  ta.addEventListener("keydown", (e) => {
-    // Only the code editor traps Tab (indent); Shift+Tab leaves it. Other multiline fields keep normal keyboard focus movement.
-    if (e.key === "Tab" && key === "code" && !e.shiftKey) {
-      e.preventDefault();
-      const s = ta.selectionStart, en = ta.selectionEnd;
-      ta.value = ta.value.slice(0, s) + "  " + ta.value.slice(en);
-      ta.selectionStart = ta.selectionEnd = s + 2;
-      node.data.config[key] = ta.value; onChange(); syncRequired();
-    }
-  });
   wrap.appendChild(ta);
 
-  // Code fields use raw JS, not {{}} syntax, so they get only a typing hint.
   if (key !== "code") {
-    mountExpressionUi(ta, wrap, node, canvasEl, isPrimaryInput(prop), key);
-  } else {
-    const hint = document.createElement("div");
-    hint.className = "field-interp-hint";
-    hint.title = "Type {{ to insert data from another node\nExample: {{HTTP Request.output.body}}";
-    hint.setAttribute("data-tooltip", "Insert data from another node");
-    hint.textContent = "{{ }}";
-    wrap.appendChild(hint);
+    mountExpressionUi(ta, wrap, node, canvasEl, prop["x-aerini-primary-input"] === true, key);
+    return wrap;
   }
 
-  if (key === "code") {
-    const loadBtn = document.createElement("button");
-    loadBtn.type = "button";
-    loadBtn.className = "code-load-btn";
-    loadBtn.textContent = "Load .js file";
-    loadBtn.addEventListener("click", () => {
-      const inp = document.createElement("input");
-      inp.type = "file"; inp.accept = ".js,.ts,.txt";
-      inp.addEventListener("change", () => {
-        const file = inp.files?.[0]; if (!file) return;
-        const reader = new FileReader();
-        reader.onload = () => {
-          ta.value = String(reader.result ?? "");
-          node.data.config[key] = ta.value; onChange(); syncRequired();
-        };
-        reader.readAsText(file);
-      });
-      inp.click();
+  // Tab indents here, so Ctrl+M is the way to move forward with the keyboard (WCAG 2.1.2).
+  const tabHint = document.createElement("div");
+  tabHint.className = "field-hint";
+  tabHint.id = "code-tab-hint";
+  tabHint.setAttribute("aria-live", "polite");
+  tabHint.textContent = TAB_INDENTS_HINT;
+  ta.setAttribute("aria-describedby", tabHint.id);
+  let tabMovesFocus = false;
+  ta.addEventListener("keydown", (e) => {
+    if (e.altKey || e.metaKey) return;
+    const isM = /^[a-z]$/i.test(e.key) ? e.key.toLowerCase() === "m" : e.code === "KeyM";
+    if (e.ctrlKey && isM) {
+      e.preventDefault();
+      tabMovesFocus = !tabMovesFocus;
+      tabHint.textContent = tabMovesFocus ? TAB_MOVES_HINT : TAB_INDENTS_HINT;
+      return;
+    }
+    if (e.key !== "Tab" || tabMovesFocus || e.shiftKey || e.ctrlKey) return;
+    e.preventDefault();
+    // execCommand is deprecated, but nothing else keeps the browser's undo history.
+    if (!document.execCommand?.("insertText", false, "  ")) {
+      ta.setRangeText("  ", ta.selectionStart, ta.selectionEnd, "end");
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
+
+  const interpHint = document.createElement("div");
+  interpHint.className = "field-interp-hint";
+  interpHint.title = "Type {{ to insert data from another node\nExample: {{HTTP Request.output.body}}";
+  interpHint.setAttribute("data-tooltip", "Insert data from another node");
+  interpHint.textContent = "{{ }}";
+
+  const problem = mkProblem();
+  const loadBtn = document.createElement("button");
+  loadBtn.type = "button";
+  loadBtn.className = "code-load-btn";
+  loadBtn.textContent = "Load .js file";
+  loadBtn.addEventListener("click", () => {
+    const inp = document.createElement("input");
+    inp.type = "file"; inp.accept = ".js,.txt";
+    inp.addEventListener("change", () => {
+      const file = inp.files?.[0]; if (!file) return;
+      const refuse = (reason: string) => { problem.textContent = reason; problem.hidden = false; };
+      problem.hidden = true;
+      if (/\.[cm]?tsx?$/i.test(file.name)) return refuse("TypeScript does not run in this node. Choose a JavaScript file.");
+      if (file.size > CODE_FILE_MAX_BYTES) return refuse(`${file.name} is larger than 1 MB.`);
+      const reader = new FileReader();
+      reader.onload = () => {
+        ta.value = String(reader.result ?? "");
+        node.data.config[key] = ta.value; onChange(); syncRequired();
+      };
+      reader.onerror = () => refuse(`Could not read ${file.name}.`);
+      reader.readAsText(file);
     });
-    wrap.appendChild(loadBtn);
-  }
+    inp.click();
+  });
+  wrap.append(tabHint, interpHint, loadBtn, problem);
 
   return wrap;
 }
 
-// ── Dispatch table ────────────────────────────────────────────────────────────
-// Keyed by prop.type. Only covers the type-keyed subset of the dispatch chain:
-// the cron / model-picker / base_url / path-picker / enum / multiline / array
-// guards run before this table is consulted. renderTextField is the fallback
-// and is not in the table because it requires extra parameters (cur, canvasEl)
-// not available in this narrower signature.
-//
-// "array" has no entry here on purpose: an array field's own items shape
-// (plain string vs. enum vs. object) decides which of renderArrayField's two
-// renderers applies, which this table's single-function-per-type shape can't
-// express — see the dedicated array check in renderField below instead.
-type FieldTypeRenderer = (
-  key: string, prop: PropSchema,
-  node: CanvasNode, onChange: () => void, syncRequired: () => void,
-) => HTMLElement;
-
-const FIELD_RENDERERS: Partial<Record<string, FieldTypeRenderer>> = {
-  number:  renderNumberField,
-  boolean: renderBoolField,
-};
-
-/** False when `renderField` below has no dedicated control for this schema
- *  property: an object, or an array whose items aren't plain strings. Those
- *  would fall through to the text input, which shows "[object Object]" and
- *  replaces the stored value with a string on the first keystroke. Keep in
- *  step with the array and type-dispatch checks in `renderField`. */
+/** False for objects and non-string arrays, which the text input would turn into a string.
+ *  Keep in step with `renderFieldPlain`. */
 export function isGenericallyEditable(prop: PropSchema): boolean {
   if (prop.enum) return true;
   if (prop.type === "object") return false;
@@ -737,24 +636,15 @@ export function isGenericallyEditable(prop: PropSchema): boolean {
   return true;
 }
 
-/** False when the stored config value is an object or array that this
- *  property's generic control would corrupt: only a list of strings under a
- *  string-list schema (array with plain-string or no `items`) survives, since
- *  every other control reads the value as text and overwrites it with a
- *  string on the first edit, and the string-list control silently drops
- *  non-string entries. Absent, null, and primitive values always fit — a
- *  number or boolean shown in a text field is coerced, not lost. Keep in step
- *  with `isGenericallyEditable` and `renderField`. */
+/** False when the stored object or array would be corrupted by this property's control.
+ *  Only a string list under a string-list schema survives. */
 export function storedValueFitsField(prop: PropSchema, value: unknown): boolean {
   if (value === null || typeof value !== "object") return true;
   const isStringList = prop.type === "array" && !prop.enum && (!prop.items?.type || prop.items.type === "string");
   return isStringList && Array.isArray(value) && value.every(x => typeof x === "string");
 }
 
-/** Render one config field. Checks: cron key → model-picker flag → AI-node
- *  base_url → path-picker flag → tool-builder flag → enum → multiline flag or key → array (string/enum
- *  items) → type dispatch table → text fallback. Order is load-bearing — do
- *  not reorder. */
+/** Check order matters: a key or schema flag wins over the property type. */
 function renderFieldPlain(
   key: string, prop: PropSchema, cur: string,
   node: CanvasNode, canvasEl: HTMLCanvasElement,
@@ -772,15 +662,11 @@ function renderFieldPlain(
   }
   if (prop.enum)            return renderEnumField(key, prop, cur, node, onChange, syncRequired);
   if (prop["x-aerini-multiline"] || MULTILINE_KEYS.includes(key)) return renderMultilineField(key, prop, cur, node, canvasEl, onChange, syncRequired);
-  // Array-of-object fields (items.type === "object", e.g. Collect Files'
-  // "sources") are excluded here on purpose — those get a bespoke
-  // node-configs extension via CUSTOM_UI_KEYS instead, and there's no
-  // generic UI this function could build for an arbitrary object shape.
   if (prop.type === "array" && (!prop.items?.type || prop.items.type === "string")) {
     return renderArrayField(key, prop, node, onChange, syncRequired);
   }
-  const typeRenderer = FIELD_RENDERERS[prop.type ?? ""];
-  if (typeRenderer) return typeRenderer(key, prop, node, onChange, syncRequired);
+  if (prop.type === "number") return renderNumberField(key, prop, node, onChange, syncRequired);
+  if (prop.type === "boolean") return renderBoolField(key, node, onChange, syncRequired);
   return renderTextField(key, prop, cur, node, canvasEl, onChange, syncRequired);
 }
 
@@ -811,14 +697,14 @@ const DATA_SWITCH_ICON =
 
 /** Number, true-or-false and dropdown fields: a labelled switch changes the fixed control into a data box. */
 function renderField(
-  key: string, prop: PropSchema, cur: string,
+  key: string, prop: PropSchema,
   node: CanvasNode, canvasEl: HTMLCanvasElement,
   onChange: () => void, syncRequired: () => void,
   fetchModels: (() => Promise<string[]>) | undefined,
   ctx?: ExtensionContext,
 ): HTMLElement {
   const plain = () => renderFieldPlain(key, prop, String(node.data.config[key] ?? ""), node, canvasEl, onChange, syncRequired, fetchModels, ctx);
-  if (!dataSwitchEligible(node.data.node_type_id, key, prop)) return renderFieldPlain(key, prop, cur, node, canvasEl, onChange, syncRequired, fetchModels, ctx);
+  if (!dataSwitchEligible(node.data.node_type_id, key, prop)) return plain();
 
   const wrap = document.createElement("div");
   wrap.className = "field-data-switch-wrap";
@@ -838,6 +724,7 @@ function renderField(
   const show = () => {
     btn.setAttribute("aria-pressed", String(dataMode));
     btn.classList.toggle("field-data-switch--on", dataMode);
+    disposeExpressionUi(slot);
     slot.replaceChildren(dataMode ? renderDataInput(key, node, canvasEl, onChange, syncRequired) : plain());
   };
   btn.addEventListener("click", () => {
@@ -858,12 +745,11 @@ function renderField(
   return wrap;
 }
 
-/** Renders the generic "Configuration" field loop for a node's config schema.
- *  Appends one field-group element per key, in order, to ctx.body. */
 function isLinuxPlatform(): boolean {
   return typeof navigator !== "undefined" && /linux/i.test(`${navigator.platform} ${navigator.userAgent}`) && !/android/i.test(navigator.userAgent);
 }
 
+/** Appends one field group per key to ctx.body. */
 export function renderConfigFieldsLoop(
   ctx: ExtensionContext,
   cfgKeys: Array<[string, PropSchema]>,
@@ -874,7 +760,6 @@ export function renderConfigFieldsLoop(
   for (const [key, prop] of cfgKeys) {
     // "(Linux only)" fields do nothing on other systems, so they are hidden there.
     if (/\(Linux only\)/.test(prop.description ?? "") && !isLinuxPlatform()) continue;
-    const cur = String(node.data.config[key] ?? "");
     const isRequired = requiredKeys.includes(key);
     let fieldEl: HTMLElement;
     const syncRequired = () => {
@@ -886,17 +771,14 @@ export function renderConfigFieldsLoop(
       ? `${prop.description ? prop.description + " · " : ""}Max ${prop.maxLength} characters`
       : prop.description;
 
-    // The Connection section's saved-credential pool for AI nodes is
-    // filtered by this node's current Provider (renderCredentialSection) —
-    // changing it has to rebuild the popover so that filter re-runs, same
-    // as any other field-visibility-affecting change.
+    // Provider filters the credential list, so changing it rebuilds the popover.
     const fieldOnChange = (key === "provider" && AI_NODE_IDS.has(node.data.node_type_id))
       ? () => { onChange(); rerender(); }
       : onChange;
 
     fieldEl = mkField(
       formatLabel(key),
-      () => renderField(key, prop, cur, node, canvasEl, fieldOnChange, syncRequired, fetchModels, ctx),
+      () => renderField(key, prop, node, canvasEl, fieldOnChange, syncRequired, fetchModels, ctx),
       hint,
       isRequired,
     );
@@ -906,9 +788,7 @@ export function renderConfigFieldsLoop(
   }
 }
 
-/** Renders the "Connection" section: saved-credential picker, plus the
- *  AI-node inline one-off API key fallback. No-ops if this node has no
- *  credential surface. */
+/** The saved-credential pickers and direct-entry boxes. */
 export function renderCredentialSection(
   ctx: ExtensionContext,
   props: Record<string, PropSchema>,
@@ -931,9 +811,7 @@ export function renderCredentialSection(
 
   if (!hasCredField) return;
 
-  // No schema field matched (forceCredSection, or a saved workflow with a
-  // credential entry whose key no longer appears in the current schema) —
-  // fall back to the same single-field default the pre-multi-field code used.
+  // forceCredSection, or a stored credential whose key left the schema.
   if (credFields.length === 0) {
     credFields.push({ key: props["api_key"] !== undefined ? "api_key" : props["password"] !== undefined ? "password" : "api_key" });
   }
@@ -951,16 +829,11 @@ export function renderCredentialSection(
   for (const { key: credKey, credType, inline } of credFields) {
     let pool = credType ? creds.filter(c => c.cred_type === credType) : creds;
 
-    // AI nodes: hard-filter the api_key picker to credentials whose Advanced
-    // Provider matches this node's currently selected Provider, plus any
-    // credential with no Provider set at all — those stay visible
-    // regardless, since Advanced metadata is optional and hiding them would
-    // silently break existing workflows. A blank or "auto" Provider means
-    // the provider is detected later (from the Base URL), so nothing can
-    // mismatch yet and the pool is left unfiltered.
+    // AI nodes list only credentials for the selected provider, plus those with none set.
+    // Blank or "auto" means the provider is detected later, so nothing is filtered.
     const isAiProviderField = credKey === "api_key" && AI_NODE_IDS.has(node.data.node_type_id);
     const curProvider = isAiProviderField
-      ? String((node.data.config as Record<string, unknown>)["provider"] ?? "")
+      ? String(node.data.config["provider"] ?? "")
       : "";
     const filterByProvider = isAiProviderField && curProvider !== "" && curProvider !== "auto";
     if (filterByProvider) {
@@ -972,24 +845,51 @@ export function renderCredentialSection(
 
     const label = credFields.length > 1 ? `Use Saved Credential — ${formatLabel(credKey)}` : "Use Saved Credential";
 
-    body.appendChild(mkField(label, () => {
-      const options = [{ value: "", label: "— none —" }, ...pool.map(c => {
-        const p = credentialProviderMap.get(c.id);
-        const optLabel = isAiProviderField && p ? `${c.name} — ${formatProviderLabel(p)}` : c.name;
-        return { value: c.id, label: optLabel };
-      })];
-      const cur = node.data.credentials[credKey] ?? "";
-      return mkCustomSelect(options.map(o => o.label), options.find(o => o.value === cur)?.label ?? "— none —", (selLabel) => {
-        const opt = options.find(o => o.label === selLabel);
-        if (opt?.value) {
-          node.data.credentials[credKey] = opt.value;
-          void autoFillFromCredentialMetadata(opt.value);
+    const credLabel = (c: { id: string; name: string }) => {
+      const p = credentialProviderMap.get(c.id);
+      return isAiProviderField && p ? `${c.name} — ${formatProviderLabel(p)}` : c.name;
+    };
+    const attached = node.data.credentials[credKey] ?? "";
+    // Labels are unique because the dropdown reports the picked label, not the id.
+    const options = [{ value: "", label: NO_CREDENTIAL }];
+    const addOption = (value: string, base: string) => {
+      let text = base;
+      for (let n = 2; options.some(o => o.label === text); n++) text = `${base} (${n})`;
+      options.push({ value, label: text });
+    };
+    for (const c of pool) addOption(c.id, credLabel(c));
+
+    // An attached credential the filters leave out stays listed: the node still carries it.
+    let mismatch: HTMLElement | undefined;
+    if (attached && !pool.some(c => c.id === attached)) {
+      const c = creds.find(x => x.id === attached);
+      addOption(attached, c ? credLabel(c) : "Missing credential");
+      const why = !c
+        ? "The attached credential is not in your saved credentials."
+        : credType && c.cred_type !== credType
+          ? `"${c.name}" is a "${c.cred_type}" credential, but this field takes "${credType}".`
+          : `"${c.name}" is saved for ${formatProviderLabel(credentialProviderMap.get(c.id) ?? "")}, not ${formatProviderLabel(curProvider)}.`;
+      mismatch = mkProblem();
+      mismatch.textContent = `${why} It is still attached. Pick another or ${NO_CREDENTIAL}.`;
+      mismatch.hidden = false;
+    }
+
+    body.appendChild(mkField(label, () => mkCustomSelect(
+      options.map(o => o.label),
+      options.find(o => o.value === attached)?.label ?? NO_CREDENTIAL,
+      (selLabel) => {
+        const picked = options.find(o => o.label === selLabel)?.value;
+        if (picked) {
+          node.data.credentials[credKey] = picked;
+          void autoFillFromCredentialMetadata(picked);
         } else {
           delete node.data.credentials[credKey];
         }
+        if (mismatch) mismatch.hidden = picked !== attached;
         onChange();
-      });
-    }));
+      },
+    )));
+    if (mismatch) body.appendChild(mismatch);
 
     if (!pool.length) {
       const warn = document.createElement("div");
@@ -1002,10 +902,7 @@ export function renderCredentialSection(
       body.appendChild(warn);
     }
 
-    // One-off inline key: AI nodes read api_key straight from config if no
-    // credential is selected, so this needs no backend support — see
-    // executor build_input(), which only overwrites resolved_input["api_key"]
-    // when node.credentials actually has an entry for credKey.
+    // The engine replaces config.api_key only when a credential is attached.
     if (credKey === "api_key" && AI_NODE_IDS.has(node.data.node_type_id)) {
       const details = document.createElement("details");
       details.className = "cred-advanced";
@@ -1016,10 +913,10 @@ export function renderCredentialSection(
       details.appendChild(mkField("API Key (one-off)", () => {
         const inp = mk<HTMLInputElement>("input");
         inp.type = "password"; inp.autocomplete = "off";
-        inp.value = String((node.data.config as Record<string, unknown>)["api_key"] ?? "");
+        inp.value = String(node.data.config["api_key"] ?? "");
         inp.placeholder = "sk-…";
         inp.addEventListener("input", () => {
-          (node.data.config as Record<string, unknown>)["api_key"] = inp.value;
+          node.data.config["api_key"] = inp.value;
           onChange();
         });
         return inp;

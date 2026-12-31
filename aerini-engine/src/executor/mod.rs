@@ -163,25 +163,26 @@ pub const REPLAY_NODE_OUTPUT_KEY: &str = "__aerini_replay_node_output";
 pub const PRESET_NODE_OUTPUTS_KEY: &str = "__aerini_preset_node_outputs";
 
 /// Wraps a run's event sink and remembers which nodes last reported "running",
-/// so a run cut short by the workflow timeout can close them out.
+/// so a run cut short can close them out.
 struct RunningNodeTracker {
-    inner:   Arc<dyn EventSink>,
-    running: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    inner:       Arc<dyn EventSink>,
+    workflow_id: String,
+    running:     std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl RunningNodeTracker {
-    fn new(inner: Arc<dyn EventSink>) -> Self {
-        Self { inner, running: std::sync::Mutex::new(std::collections::BTreeSet::new()) }
+    fn new(inner: Arc<dyn EventSink>, workflow_id: String) -> Self {
+        Self { inner, workflow_id, running: Default::default() }
     }
 
     /// Reports every node still running as "error", straight to the wrapped sink.
-    fn report_timed_out(&self, workflow_id: &str) {
+    fn report_unfinished(&self) {
         let nodes = std::mem::take(
             &mut *self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         for node_id in nodes {
             self.inner.emit("node-status", serde_json::json!({
-                "workflow_id": workflow_id,
+                "workflow_id": self.workflow_id,
                 "node_id":     node_id,
                 "status":      "error",
             }));
@@ -205,6 +206,18 @@ impl EventSink for RunningNodeTracker {
             }
         }
         self.inner.emit(event, payload);
+    }
+}
+
+/// Closes out unfinished nodes however `run()` ends: a workflow timeout, or the
+/// caller dropping the future. A run that completes has none left.
+struct ReportUnfinishedOnDrop(Option<Arc<RunningNodeTracker>>);
+
+impl Drop for ReportUnfinishedOnDrop {
+    fn drop(&mut self) {
+        if let Some(tracker) = &self.0 {
+            tracker.report_unfinished();
+        }
     }
 }
 
@@ -285,7 +298,6 @@ impl WorkflowExecutor {
     /// Enable parallel execution of independent branches.
     /// When true, nodes whose upstream dependencies have all completed are run
     /// concurrently via tokio tasks instead of sequentially. Default: false.
-    /// The sequential path is unchanged when this is false.
     pub fn with_parallel_execution(mut self, enabled: bool) -> Self {
         self.config = self.config.with_parallel_execution(enabled);
         self
@@ -540,8 +552,8 @@ impl WorkflowExecutor {
     /// runs and are accessible in any node config field via `{{$vars.key}}` expressions.
     ///
     /// Returns `Err(EngineError::WorkflowTimeout)` if the workflow exceeds its configured
-    /// maximum duration; nodes still running at that moment are reported through the
-    /// event sink with the `node-status` "error". Graph errors (cycles, unknown node references) and unregistered
+    /// maximum duration. Nodes still running then, or when the returned future is
+    /// dropped, are reported through the event sink with the `node-status` "error". Graph errors (cycles, unknown node references) and unregistered
     /// node types also return `Err`. Individual node failures are recorded in the result
     /// and do not cause an `Err` return unless the workflow has no recovery path.
     pub async fn run(
@@ -560,37 +572,19 @@ impl WorkflowExecutor {
             }
         };
 
-        // One run-level memory-tracking group,
-        // covering the entire run (both branches below). Keyed by
-        // `workflow.id` — safe because desktop's `ActiveRunToken` exec-lock,
-        // `aerini-server`'s `ApiState::exec_locks`, and `SchedulerDaemon`'s
-        // own exec-lock already guarantee at most one concurrent execution of a
-        // given `workflow_id` across every entry point that calls `run()`,
-        // so no separate per-call unique id is needed for the live registry
-        // to stay unambiguous while this run is in flight. Dropped (and thus
-        // removed from the live registry) on every exit path — normal
-        // completion, an `Err` return, or the `tokio::time::timeout` below
-        // dropping the future mid-poll on timeout — via ordinary `Drop`,
-        // nothing extra needed here.
+        // Memory and performance tracking are keyed by workflow id, so overlapping
+        // runs of one workflow share an entry.
         let mem_meta = crate::mem_tracking::GroupMeta::run(workflow.id.clone());
 
-        // Wraps the existing mem_tracking-tracked run in perf_monitor's aggregation layer,
-        // one level further out. Same `workflow.id` key as
-        // `mem_meta` above, same safety argument (see perf_monitor's own
-        // module doc, "Key — workflow_id, not a fresh run id"), so no
-        // additional id needs threading through here. Wraps outside the
-        // timeout — not duplicated inside both branches below — so a run
-        // that times out is still sampled for its full duration and still
-        // gets a frozen report (mapped to `Failed` below) instead of
-        // silently skipping perf tracking on that path.
+        // Performance tracking wraps the timeout, so a timed-out run still gets a report.
         let perf_workflow_id = workflow.id.clone();
-        let tracker = limit_secs
-            .and(self.config.event_sink.clone())
-            .map(|sink| Arc::new(RunningNodeTracker::new(sink)));
+        let tracker = self.config.event_sink.clone()
+            .map(|sink| Arc::new(RunningNodeTracker::new(sink, workflow.id.clone())));
         let tracked_executor;
-        let executor: &Self = match &tracker {
+        let _report_unfinished = ReportUnfinishedOnDrop(tracker.clone());
+        let executor: &Self = match tracker {
             Some(t) => {
-                tracked_executor = self.clone().with_event_sink(t.clone());
+                tracked_executor = self.clone().with_event_sink(t);
                 &tracked_executor
             }
             None => self,
@@ -605,15 +599,10 @@ impl WorkflowExecutor {
                         crate::mem_tracking::run_tracked(mem_meta, executor.run_inner(workflow, initial_variables)),
                     ).await {
                         Ok(result) => result,
-                        Err(_elapsed) => {
-                            if let Some(t) = &tracker {
-                                t.report_timed_out(&wf_id);
-                            }
-                            Err(EngineError::WorkflowTimeout {
-                                workflow_id: wf_id,
-                                limit_secs: secs,
-                            })
-                        }
+                        Err(_elapsed) => Err(EngineError::WorkflowTimeout {
+                            workflow_id: wf_id,
+                            limit_secs: secs,
+                        }),
                     }
                 } else {
                     crate::mem_tracking::run_tracked(mem_meta, executor.run_inner(workflow, initial_variables)).await
@@ -1636,6 +1625,24 @@ mod tests {
         let events = sink.0.lock().unwrap().clone();
         assert_eq!(events.first(), Some(&("n1".to_string(), "running".to_string())));
         assert_eq!(events.last(), Some(&("n1".to_string(), "error".to_string())));
+    }
+
+    #[tokio::test]
+    async fn dropping_a_run_reports_in_flight_nodes_as_error() {
+        let mut registry = NodeRegistry::new();
+        registry.register(Arc::new(SlowNode));
+        let sink = Arc::new(RecordingSink(std::sync::Mutex::new(Vec::new())));
+        let executor = WorkflowExecutor::new(Arc::new(registry), Arc::new(NoopCredentials))
+            .with_event_sink(sink.clone());
+        let workflow = single_node_workflow("slow_test", None);
+        let run = tokio::spawn(async move { executor.run(Arc::new(workflow), HashMap::new()).await });
+
+        while sink.0.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        assert_eq!(sink.0.lock().unwrap().last(), Some(&("n1".to_string(), "error".to_string())));
     }
 
     #[tokio::test]

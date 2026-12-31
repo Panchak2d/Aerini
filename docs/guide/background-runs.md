@@ -32,9 +32,15 @@ Once handed to the scheduler, a Schedule trigger's three modes behave like this:
 - **Cron**: works out the next time your expression matches, waits until then, fires, and repeats. An expression that can't be read, or that never matches a date, is refused when you click Schedule Run.
 - **Once**: waits until the configured time, fires exactly once, then marks itself done and doesn't fire again. If that time has already passed by the moment you click Schedule Run, it fires right away instead of failing, with a warning that the original time was missed.
 
+These times follow your computer's clock. If the computer was asleep when a run was due, the job fires once within about 30 seconds of waking, however many runs it missed.
+
 ## How Webhook behaves in the background
 
 A background Webhook trigger works differently from Schedule: instead of waiting for a fixed point in time, it binds its configured port and path and sits there listening. The moment a request arrives, it fires the workflow and immediately starts listening again for the next one. There's no "waiting until the next scheduled time," only "waiting for the next request."
+
+If the node has no secret, a request sent by a web page on another computer is refused with `403`, so a site you visit can't fire your workflow. Scripts, services and pages served from your own machine are accepted. If a website of yours has to call the webhook from the browser, set a secret.
+
+A query string on the request URL is ignored when the path is matched. A request with more than 100 headers, or a header line over 8 KB, is refused with `431`. The `x-webhook-secret` header is not included in the trigger's `headers` output.
 
 Two workflows can't claim the same port at once. If you try, Aerini tells you which workflow already has it rather than failing with a raw connection error.
 

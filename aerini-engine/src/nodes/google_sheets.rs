@@ -210,7 +210,10 @@ impl Node for GoogleSheetsNode {
             Ok(r) => r,
             Err(e) => return NodeOutput::failure(e),
         };
-        let access_token = match Self::resolve_access_token(&input.input).await {
+        let allow_sign_in = !input.context.metadata.get(oauth_listener::SIGN_IN_DISABLED_KEY)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let access_token = match Self::resolve_access_token(&input.input, allow_sign_in).await {
             Ok(t) => t,
             Err(e) => return NodeOutput::failure(e),
         };
@@ -312,13 +315,13 @@ impl GoogleSheetsNode {
     /// With `client_id` and `client_secret` the token comes from
     /// `oauth_listener::get_tokens`, which stores it, checks expiry and
     /// refreshes it. Without them, a pasted `api_key` access token is used as is.
-    async fn resolve_access_token(cfg: &Value) -> Result<String, NodeError> {
+    async fn resolve_access_token(cfg: &Value, allow_sign_in: bool) -> Result<String, NodeError> {
         let client_id = cfg["client_id"].as_str().filter(|s| !s.is_empty());
         let client_secret = cfg["client_secret"].as_str().filter(|s| !s.is_empty());
 
         match (client_id, client_secret) {
             (Some(id), Some(secret)) => {
-                oauth_listener::get_tokens("google_sheets", id, secret)
+                oauth_listener::get_tokens("google_sheets", id, secret, allow_sign_in)
                     .await
                     .map(|t| t.access_token)
             }
@@ -348,7 +351,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_access_token_falls_back_to_api_key_when_no_oauth_creds() {
         let cfg = json!({ "api_key": "raw-token-123" });
-        let token = GoogleSheetsNode::resolve_access_token(&cfg).await.unwrap();
+        let token = GoogleSheetsNode::resolve_access_token(&cfg, false).await.unwrap();
         assert_eq!(token, "raw-token-123");
     }
 
@@ -358,14 +361,14 @@ mod tests {
         // otherwise a config with blank fields would try (and fail) the OAuth
         // path instead of correctly falling back to api_key.
         let cfg = json!({ "client_id": "", "client_secret": "", "api_key": "raw-token-123" });
-        let token = GoogleSheetsNode::resolve_access_token(&cfg).await.unwrap();
+        let token = GoogleSheetsNode::resolve_access_token(&cfg, false).await.unwrap();
         assert_eq!(token, "raw-token-123");
     }
 
     #[tokio::test]
     async fn resolve_access_token_errors_when_nothing_provided() {
         let cfg = json!({});
-        let err = GoogleSheetsNode::resolve_access_token(&cfg).await.unwrap_err();
+        let err = GoogleSheetsNode::resolve_access_token(&cfg, false).await.unwrap_err();
         assert_eq!(err.code, "MISSING_TOKEN");
         assert!(!err.recoverable);
     }
@@ -376,7 +379,7 @@ mod tests {
         // silently fall back to api_key — that would mask a real misconfiguration
         // (e.g. secret not pasted yet) behind a possibly-stale manual token.
         let cfg = json!({ "client_id": "abc", "api_key": "raw-token-123" });
-        let err = GoogleSheetsNode::resolve_access_token(&cfg).await.unwrap_err();
+        let err = GoogleSheetsNode::resolve_access_token(&cfg, false).await.unwrap_err();
         assert_eq!(err.code, "INCOMPLETE_OAUTH_CONFIG");
     }
 

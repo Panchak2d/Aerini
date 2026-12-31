@@ -1,6 +1,7 @@
 import { cancelRun, runWorkflow, type WorkflowResult } from "../ipc/workflow";
 import { valueAt, type SourceGraph } from "../data-sources";
 import { previewField } from "../field-preview";
+import { isImeKey } from "../utils";
 import {
   DESCRIBE_NODE_ID,
   DESCRIBE_REQUEST_MAX,
@@ -42,14 +43,14 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls: string, text?: s
   return e;
 }
 
-/** Adds the "Describe it" button to a field's bar and the panel under it. */
+/** Adds the "Describe it" button to a field's bar and the panel under it. Returns a function that cancels a request still in flight. */
 export function mountDescribeIt(
   field: Field,
   host: HTMLElement,
   bar: HTMLElement,
   nodeId: string,
   getGraph: () => DescribeGraph | undefined,
-): void {
+): () => void {
   const btn = el("button", "field-describe");
   btn.type = "button";
   btn.setAttribute("aria-label", "Describe what this field should contain");
@@ -63,8 +64,12 @@ export function mountDescribeIt(
 
   let runId: string | null = null;
 
-  function close(): void {
+  function cancelPending(): void {
     if (runId !== null) { cancelRun(runId).catch(() => {}); runId = null; }
+  }
+
+  function close(): void {
+    cancelPending();
     panel.hidden = true;
     panel.replaceChildren();
     btn.setAttribute("aria-expanded", "false");
@@ -180,9 +185,6 @@ export function mountDescribeIt(
     refreshSent();
 
     cancel.addEventListener("click", close);
-    panel.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") { e.stopPropagation(); close(); btn.focus(); }
-    });
 
     propose.addEventListener("click", () => { void run(); });
 
@@ -280,6 +282,10 @@ export function mountDescribeIt(
     request.focus();
   }
 
+  panel.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !isImeKey(e)) { e.stopPropagation(); close(); btn.focus(); }
+  });
+
   btn.setAttribute("aria-expanded", "false");
   btn.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -290,4 +296,6 @@ export function mountDescribeIt(
     btn.setAttribute("aria-expanded", "true");
     render();
   });
+
+  return cancelPending;
 }

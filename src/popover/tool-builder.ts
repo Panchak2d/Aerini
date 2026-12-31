@@ -1,5 +1,6 @@
 import { mkCustomSelect } from "../node-configs/popover-utils";
 import type { CanvasNode } from "../canvas/Node";
+import { disposeExpressionUi } from "./expression-field";
 
 export const TOOL_PARAM_TYPES = ["string", "number", "integer", "boolean"] as const;
 export type ToolParamType = typeof TOOL_PARAM_TYPES[number];
@@ -219,6 +220,7 @@ export function renderToolBuilderField(
 
   const show = () => {
     bar.replaceChildren();
+    disposeExpressionUi(body);
     body.replaceChildren();
     if (mode === "builder") {
       bar.appendChild(button("Edit as JSON", "folder-pick-btn", () => { mode = "json"; show(); }));

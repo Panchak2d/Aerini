@@ -55,6 +55,27 @@ export function mk<T extends HTMLElement>(tag: string): T {
   return document.createElement(tag) as T;
 }
 
+/** Stores a number input's value within [min, max] as it is typed. The box shows the
+ *  stored value once the edit is committed, so a partly typed number is left alone. */
+export function bindNumberInput(
+  inp: HTMLInputElement,
+  min: number | undefined,
+  max: number | undefined,
+  store: (value: number | undefined) => void,
+  stored: () => unknown,
+): void {
+  if (min !== undefined) inp.min = String(min);
+  if (max !== undefined) inp.max = String(max);
+  inp.addEventListener("input", () => {
+    const v = parseFloat(inp.value);
+    if (Number.isNaN(v)) { store(undefined); return; }
+    // More digits only raise a number above a non-negative cap, so show the cap at once.
+    if (max !== undefined && max >= 0 && v > max) inp.value = String(max);
+    store(Math.min(Math.max(v, min ?? -Infinity), max ?? Infinity));
+  });
+  inp.addEventListener("change", () => { inp.value = String(stored() ?? ""); });
+}
+
 export function mkSection(title: string): HTMLElement {
   const d = document.createElement("div");
   d.className = "popover-section-title";
@@ -100,8 +121,10 @@ export function mkField(label: string, factory: () => HTMLElement, hint?: string
     h.className = "field-hint";
     h.id = `${fieldId}-hint`;
     h.textContent = hint;
-    // Let the input announce the hint via aria-describedby.
-    if (focusable) focusable.setAttribute("aria-describedby", `${fieldId}-hint`);
+    if (focusable) {
+      const described = focusable.getAttribute("aria-describedby");
+      focusable.setAttribute("aria-describedby", described ? `${described} ${h.id}` : h.id);
+    }
     g.appendChild(h);
   }
 

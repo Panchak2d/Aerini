@@ -274,6 +274,8 @@ Upload video or image content to YouTube, Instagram, or TikTok.
 
 **Checked before sign-in:** platform, title, privacy, client ID and secret, caption and title lengths, and every file entry (a missing `data`, a non-URL for Instagram, a file type TikTok cannot take). A problem there fails the node at once, without opening a browser.
 
+**Sign-in:** when no usable sign-in is stored, the node opens the default browser and waits 60 seconds for the redirect to `http://127.0.0.1:42069/callback`. Tokens are kept in the OS keychain; if the keychain cannot be read the node fails with `OAUTH_KEYCHAIN_ERROR`. If port 42069 cannot be used, another port is chosen, except for Instagram, which fails because it accepts only the registered address. YouTube and TikTok sign-ins use PKCE. A stored sign-in is dropped when the provider says the grant is no longer valid, not for a wrong client secret or a network failure.
+
 **Instagram:** Instagram fetches the media itself, so each file's `data` must be a publicly reachable `http(s)` URL. Aerini creates a media container (an image, or a Reel for a video), waits for Instagram to process it (up to 2 minutes for an image, 10 for a video), then publishes it. The type comes from `mime_type`, or from the URL's extension when the type is generic. Only professional (Business or Creator) accounts can publish.
 
 **TikTok:** accepts `video/mp4`, `video/quicktime` and `video/webm` (or a `.mp4`, `.mov` or `.webm` name when `mime_type` is generic), up to 4 GB. After the upload Aerini checks TikTok's status for up to 90 seconds so a processing failure is reported; a post still processing then returns `status: "processing"`. An app that has not passed TikTok's audit can only post `self_only`; TikTok's refusal is reported as `TIKTOK_APP_UNAUDITED`.
@@ -357,6 +359,8 @@ Read from or write to a spreadsheet via the Sheets API.
 | `api_key` | API Key | A pasted OAuth 2.0 access token instead of client ID/secret. Does not auto-refresh and expires after about an hour. Only used when Client ID/Secret aren't set. |
 
 **Ports:** default (In → Out).
+
+**Sign-in:** with a Client ID and Client Secret, the first run opens the browser and works as described under Social Upload, including the keychain and PKCE.
 
 **Output:** `values` (from `get_values`; an empty list when the range holds no data), `updatedRange`, `updatedRows`, `updatedColumns`, `updatedCells`. If Google returns no update summary for an append, the output is Google's whole reply instead.
 
