@@ -35,36 +35,8 @@ export function initSidebarSections(): void {
 }
 
 /**
- * Resets every piece of DOM state that user interaction can mutate at runtime
- * but that the HTML source-of-truth never re-asserts.
- *
- * Safe to call unconditionally — every operation is idempotent:
- * adding "hidden" to an already-hidden element, removing a class that is not
- * present, removing a non-existent element, and writing a style to its current
- * value are all no-ops.
- *
- * Issues addressed:
- *   1. Search bar — hidden class stripped by toggle, stays stripped through
- *      a hot bundle reload. The visible result is a blank styled input in the
- *      sidebar (the originally reported bug). Only Background Runs still has
- *      a toggle; Workflows search is always visible (see bindWorkflowSectionControls).
- *   2. Stale input values — bar is hidden but typed text remains; the workflow
- *      list is filtered with no visible indication why. The always-visible
- *      workflow search input is cleared the same way, just without a bar/button pair.
- *   3. Orphaned dropdowns — sort/filter dropdowns are appended to document.body
- *      and removed only by their own dismiss listener. If that listener is lost
- *      the element is stuck: visible, interactive, and broken.
- *   4. Sort button stale state — data-sort and active class persist; visual
- *      says "Z → A" while WorkflowManager.sortMode has reset to "updated_desc".
- *   5. Filter button stale state — same mismatch for bg runs data-filter/active.
- *   6. Resize handle dragging class — added on mousedown, removed on mouseup.
- *      If a reload fires mid-drag the mouseup handler is gone; "dragging" stays.
- *   7. Body transition stuck — set to "none" on resize mousedown, cleared on
- *      mouseup for the same reason. A stuck "none" silently kills all CSS
- *      transitions app-wide until the next full page load.
- *   8. Body resizing-h class — same mousedown/mouseup pair as #6;
- *      a stuck class here forces `cursor: col-resize !important` app-wide,
- *      not just a broken transition.
+ * Restores DOM state that interaction or a hot reload can leave stuck (search
+ * bars, dropdowns, sort/filter buttons, resize classes). Idempotent.
  */
 function resetTransientState(): void {
   // 1 + 2 — Search bars and stale input values

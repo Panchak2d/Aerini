@@ -259,32 +259,15 @@ fn insert_common_security_headers(h: &mut axum::http::HeaderMap) {
     );
 }
 
-/// Security headers for the JSON API server, plus the one static asset
-/// (`/aerini-widget.js`) that is intentionally registered outside the
-/// `protected` router (see `api_server/mod.rs` route table doc comment).
+/// Security headers for the API server and `/aerini-widget.js`.
 ///
-/// This stays a single layer at its original position — the outermost layer
-/// on `app`, added last in `api_server/mod.rs` — rather than being split into
-/// two Router-level layers around the CORS/rate-limit/body-limit stack.
-/// Splitting it would reorder `cors` to be outermost, and `CorsLayer` returns
-/// preflight (`OPTIONS`) responses directly without calling the inner
-/// service — confirmed via tower-http issue #497. That would mean `/api/*`
-/// preflight responses stop getting these headers entirely, not just a
-/// different `cache-control` value. Branching by path here keeps every other
-/// route's layering, and therefore its preflight behaviour, byte-identical.
+/// Keep this as one outermost layer. Splitting it around `CorsLayer` would drop these
+/// headers from preflight responses, which CORS answers without calling inner services
+/// (tower-http #497).
 ///
-/// CSP is `default-src 'none'` for the JSON API — it returns only JSON, never
-/// HTML. The widget asset is excluded from that CSP value: a
-/// `content-security-policy` response header on a plain `<script src>`
-/// resource is inert (CSP governs what a *document* may load and execute,
-/// not how a fetched script asset is itself cached or run), so omitting it
-/// here changes no browser-enforced behavior — it would just be a header the
-/// browser ignores on this response.
-///
-/// `/api/health` deliberately stays under the strict `no-store` branch even
-/// though it is also unauthenticated: it exists to be polled by load
-/// balancers and uptime monitors, and a cached stale "ok" would defeat that
-/// purpose by hiding a real outage.
+/// The JSON API gets CSP `default-src 'none'`. The widget script omits it: CSP on a
+/// fetched script has no effect. `/api/health` stays `no-store` so monitors never see a
+/// cached "ok".
 pub async fn api_security_headers(
     req:  axum::extract::Request,
     next: axum::middleware::Next,

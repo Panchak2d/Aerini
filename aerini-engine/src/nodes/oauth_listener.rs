@@ -1072,8 +1072,8 @@ mod tests {
         ];
         for (status, body, code, recoverable, reauth) in cases {
             let e = endpoint_failure("Google", status, body);
-            assert_eq!((e.code.as_str(), e.recoverable), (code, recoverable), "{status} {body}");
-            assert_eq!(requires_reauth(&e), reauth, "{status} {body}");
+            assert_eq!((e.code.as_str(), e.recoverable), (code, recoverable), "{status} {code}");
+            assert_eq!(requires_reauth(&e), reauth, "{status} {code}");
         }
         assert!(endpoint_failure("Google", 400, &revoked).message.contains("Token has been revoked."));
         assert!(endpoint_failure("Google", 401, &bad_secret).message.contains("client ID and secret"));

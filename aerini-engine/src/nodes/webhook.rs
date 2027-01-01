@@ -26,26 +26,13 @@ use super::util::{cfg_bool_opt, cfg_u64_opt, secrets_equal};
 /// all exit paths via `scopeguard::guard`.
 static ACTIVE_PORTS: Lazy<DashSet<u16>> = Lazy::new(DashSet::new);
 
-/// Reserved `ExecutionContext::variables` key the scheduler daemon
-/// (`scheduler::runner::fire_once_with_vars`, called from
-/// `TriggerKind::Webhook`) uses to hand this node an already-accepted
-/// request, instead of letting it bind the port a second time. The daemon's
-/// own listener is held for the life of the running job — a second bind on
-/// the same port always fails. Namespaced with `__aerini_` so it cannot
-/// collide with a workflow author's own `Set Variable` key.
+/// Reserved `ExecutionContext::variables` key through which the scheduler hands this
+/// node an accepted request. The scheduler's listener holds the port, so a second bind
+/// would fail.
 ///
-/// Value shape: `{"node_id": string, "payload": {body,headers,method,path[,files]}}`
-/// (`files` present only when `body.attachments` is an array).
-/// `node_id` identifies which Webhook node this came from — `execute()` only
-/// short-circuits when it matches its own `input.node_id`, so an unrelated
-/// second Webhook node elsewhere in the same workflow still binds and waits
-/// normally. Matched by node_id rather than port/path because a user-supplied
-/// `port_override` (see `Scheduler::start_job`) can make the actually-bound
-/// port differ from this node's own stored config.
-///
-/// Deliberately left in `variables` for the rest of the run (not cleared
-/// after use): a `Get Variable` node reading this exact reserved key back is
-/// not a leak, it's the same payload the trigger node already returned.
+/// Value: `{"node_id": string, "payload": {body,headers,method,path[,files]}}`.
+/// `execute()` uses it only when `node_id` is its own, so other Webhook nodes still
+/// bind. Matching by id survives a `port_override` that changes the bound port.
 pub const WEBHOOK_TRIGGER_PAYLOAD_KEY: &str = "__aerini_webhook_payload";
 
 /// Prefix marking a signed, time-limited trigger token rather than the raw
@@ -786,8 +773,7 @@ mod tests {
         assert_eq!(out.error.unwrap().code, "INVALID_PORT");
     }
 
-    /// No reserved key at all (ad-hoc, non-scheduler invocation) — must behave
-    /// exactly as before this patch: falls through to the normal bind path.
+    /// Without the reserved key (ad-hoc run) the node takes the normal bind path.
     #[tokio::test]
     async fn no_reserved_key_falls_through_to_normal_path() {
         let input = make_input("n1", 1, "/hook", HashMap::new());

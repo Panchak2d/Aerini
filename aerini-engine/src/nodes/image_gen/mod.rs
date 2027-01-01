@@ -1,24 +1,15 @@
 // Image Generation Node
 //
-// Providers (config string -> implementation), each in its own file:
-//   gpt_image_2 / gpt_image_1 / dalle3 -> OpenAI gpt-image-2. The two older names
-//     stay so saved workflows run: OpenAI shut gpt-image-1 down on October 23 2026
-//     and DALL-E 3 on May 12 2026. n>1 sends one request per image.
-//   nano_banana / imagen4 -> Gemini image model (`model` field). "imagen4" stays as
-//     a config name: the Imagen 4 direct API shut down on August 17 2026. Safety
-//     blocks and text-only replies arrive as HTTP 200 and become PROMPT_BLOCKED,
-//     IMAGE_BLOCKED and NO_IMAGE_RETURNED. gemini-2.5-flash-image's earliest
-//     shutdown is March 15 2027 (replacement gemini-3.1-flash-lite-image).
-//   flux_pro / flux_2_pro -> Black Forest Labs, async: submit, poll polling_url
-//     (the key goes only to an https bfl.ai address), download result.sample
-//     (expires in 10 minutes). n>1 loops.
-//   a1111 -> Automatic1111 txt2img, local; n is the native batch_size.
-//   comfyui -> ComfyUI server, local; the workflow decides how many images it
-//     saves, so n is ignored (a log line says so).
-// Local providers need no api_key and have their base_url SSRF-checked once.
-// Sources: developers.openai.com/api/reference, ai.google.dev/gemini-api/docs
-// (deprecations, image-generation), docs.bfl.ml, the Automatic1111 API docs,
-// ComfyUI server routes; checked June to November 2026.
+// Providers (config value -> backend):
+//   gpt_image_2 / gpt_image_1 / dalle3 -> OpenAI gpt-image-2; one request per image.
+//   nano_banana / imagen4 -> Gemini image model (`model` field). Safety blocks and
+//     text-only replies arrive as HTTP 200.
+//   flux_pro / flux_2_pro -> Black Forest Labs: submit, poll, download. The key goes
+//     only to an https bfl.ai address.
+//   a1111 -> local Automatic1111 txt2img.
+//   comfyui -> local ComfyUI; the workflow decides the image count, so n is ignored.
+// The older config names keep saved workflows running after those models shut down.
+// Local providers need no api_key; their base_url is SSRF-checked once.
 //
 // Output (DATA CONTRACT):
 //   { "files": [{"filename":"...","data":"<raw b64>","mime_type":"image/..."}],

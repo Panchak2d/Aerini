@@ -25,52 +25,16 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_RUN_ID_BYTES: usize = 128;
 
-/// Bookkeeping for in-flight manual `run_workflow` invocations. Two
-/// independent concerns, deliberately keyed differently:
+/// Bookkeeping for in-flight manual `run_workflow` calls.
 ///
-/// - **Cancellation** — one [`CancellationToken`] per `run_id` (a fresh id
-///   the frontend generates for *every* `run_workflow` call, including
-///   single-node test runs — see `run-manager/state-machine.ts::start`).
-///   Each `run_workflow` invocation registers its own token under its own
-///   `run_id` and removes only that entry on completion (success, error, or
-///   cancellation) — see `commands/workflow.rs::run_workflow`. `cancel_run`
-///   takes a `run_id` and cancels only that entry, so two concurrent
-///   invocations (e.g. a whole-workflow run racing a single-node test run)
-///   each hold an independent cancellation handle instead of sharing one.
+/// - Cancellation: one [`CancellationToken`] per `run_id`, so concurrent invocations
+///   cancel independently.
+/// - Duplicate guard: one exec-lock per `workflow_id`. A second run of the same saved
+///   workflow is rejected with `SchedulerError::AlreadyRunning`, preventing doubled
+///   side effects.
 ///
-/// - **Duplicate-execution guard** — one `tokio::sync::Mutex<()>` exec-lock
-///   per `workflow_id` (the workflow's own stable id parsed from the saved
-///   JSON — *not* `run_id`, which is fresh every call and would never
-///   collide with anything). A second `run_workflow` call for the *same*
-///   `workflow_id` while the first is still in flight is rejected with
-///   `SchedulerError::AlreadyRunning` rather than executing concurrently.
-///   All three of this codebase's execution surfaces serialize same-workflow
-///   runs this way: `SchedulerDaemon::exec_locks` (scheduler, skip-if-busy),
-///   `ApiState::exec_locks` (`aerini-server`, reject-if-busy after a 5s
-///   timeout), and this exec-lock for desktop. A manual Run is a direct
-///   user action, so it gets the server's reject-if-busy shape — an
-///   explicit "already running" response, not a silently dropped attempt.
-///   Per-`run_id` cancellation tracking alone would not stop two runs of
-///   the identical saved workflow from executing fully concurrently and
-///   doubling every side effect (HTTP calls, file writes, DB rows,
-///   emails); closing that gap is this exec-lock's entire job.
-///
-/// Single-node test runs build their subgraph under a distinct
-/// `${workflowId}_sub` id (`run-manager/stream-handler.ts::handleRunSingleNode`),
-/// so they use their own exec-lock bucket and do not serialize against (or
-/// get rejected by) a concurrent full run of the same open canvas — a
-/// deliberate, disclosed scope boundary. Same-canvas overlap between a full
-/// run and a single-node test run is instead prevented client-side, by both
-/// entry points sharing one `isRunning`/`activeRunId` pair on
-/// `RunStateMachine` (see `run-manager/state-machine.ts`); this exec-lock's
-/// job is specifically to stop two invocations of the *identical* saved
-/// workflow from double-executing.
-///
-/// `aerini_engine::executor::WorkflowExecutor::run()` creates fully
-/// independent internal state per call (`new_shared_state`), so concurrent
-/// runs are already independent at the engine level — this struct's locks
-/// exist purely for command-layer bookkeeping, with no engine-level
-/// counterpart needed.
+/// Single-node test runs use a `${workflowId}_sub` id, so they do not contend with a
+/// full run here; the frontend's `RunStateMachine` prevents that overlap.
 pub struct ActiveRunToken {
     cancel_tokens: Mutex<HashMap<String, CancellationToken>>,
     exec_locks:    Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,

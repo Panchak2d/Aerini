@@ -22,48 +22,18 @@ use super::web_search::{OPENAI_SEARCH_MODEL, SearchSite, check_web_search};
 
 /// AI Agent node: gives a model a goal and a set of tools and returns its answer.
 ///
-/// The node makes one model call. It cannot run the tools it is given: when the
-/// model asks for one, the request comes back in `tool_calls` with
-/// `awaiting_tools` set, and the workflow's own nodes do the work. Inventing a
-/// tool result so the model could continue would let it act on made-up data and
-/// bill a call per round.
+/// The node makes one model call and never runs tools. Requests come back in
+/// `tool_calls` with `awaiting_tools` set for the workflow to execute; inventing a
+/// result would let the model act on made-up data.
 ///
-/// **Provider behaviour:**
-/// - OpenAI / OpenAI-compatible, Anthropic and Gemini: tool definitions are
-///   sent; the reply carries the text and any tool requests in the same
-///   `tool_calls` shape, so a workflow routes them the same way for every
-///   provider.
-///
-/// **Tool controls** (`tool_choice`, `single_tool_call`, `strict_tools`) map to
-/// each provider's own request fields. A setting a provider cannot honor fails
-/// the node with `INVALID_TOOL_CONTROLS` instead of being dropped.
-///
-/// **Structured output** (`response_schema`): the schema goes to the provider's
-/// JSON-schema reply mode, and the reply is parsed and checked against it here
-/// too, because a server may accept the setting without enforcing it. The
-/// result is `structured`, `structured_valid` and `structured_error`.
-///
-/// **Web search** (`web_search`) uses the provider's own search, which runs on
-/// the provider's side inside the same call, so the node still makes one
-/// request: Anthropic's `web_search` server tool, Gemini's `google_search`
-/// tool, and `web_search_options` on OpenAI's search models. The queries and
-/// the pages the reply drew on come back in `search_queries` and `sources`.
-/// Combinations a provider is not known to accept fail with `INVALID_WEB_SEARCH`.
-///
-/// **Effort** (`effort`) maps to Anthropic's `output_config.effort`, Gemini's
-/// `thinkingConfig.thinkingLevel` and `reasoning_effort` for OpenAI-compatible
-/// servers. A level the chosen model rejects comes back as the provider's error.
-///
-/// **Continuation** (`messages`, `tool_results`, `return_messages`): the node
-/// keeps no state between runs, so a conversation goes on only through what the
-/// workflow hands back in. With `return_messages` on, the output carries the
-/// conversation as the provider's own messages; wired into a later AI Agent's
-/// `messages` together with `tool_results`, it lets the model go on from its
-/// tool requests. Those messages travel untouched, because each vendor wants
-/// its reasoning state replayed exactly as it sent it. A list of plain
-/// `{role, content}` turns, as AI Memory returns, is accepted too. Neither
-/// input can set system instructions: those come only from the node's own
-/// System field.
+/// - Tool controls a provider cannot honor fail with `INVALID_TOOL_CONTROLS`.
+/// - `response_schema` replies are also validated here, because a server may accept
+///   the setting without enforcing it.
+/// - `web_search` uses the provider's own search inside the same call. Unsupported
+///   combinations fail with `INVALID_WEB_SEARCH`.
+/// - The node keeps no state. `return_messages` outputs the provider's own messages,
+///   to be fed back untouched with `tool_results`, since vendors require their
+///   reasoning state replayed as sent. Neither input can set system instructions.
 pub struct AiAgentNode;
 
 #[async_trait]

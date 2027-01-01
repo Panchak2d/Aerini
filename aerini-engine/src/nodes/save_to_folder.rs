@@ -1,31 +1,19 @@
 // SaveToFolder Node
 //
-// Writes media contract files to disk. Two modes:
+// Writes media contract files to disk.
+//   Subfolder mode (config.subfolders non-empty): one dynamic input port per
+//     subfolder, written to folder_path/<name>/.
+//   Flat mode: config["files"] is written to folder_path.
 //
-//   Subfolder mode (config.subfolders non-empty):
-//     One dynamic input port per subfolder. Each port's source_expr is resolved
-//     by the executor to a JSON string containing a media contract or files array.
-//     Files are written to folder_path/<subfolder.name>/.
+// Filenames and subfolder names are sanitized and collisions get a numeric suffix.
+// folder_path is user-selected and not sanitized; under a server file sandbox it and
+// every subfolder must resolve inside the sandbox root.
 //
-//   Flat mode (no subfolders):
-//     Single static input port "input". config["files"] holds the files array
-//     (resolved from a user-specified expression) and written directly to folder_path.
+// Each file is written to a temp file and renamed, so an interrupted run never leaves
+// a truncated file at the target path.
 //
-// Dynamic ports: YES — implements is_dynamic_ports() + ports_from_config().
-//
-// Names: path separators, NUL and trailing dots/spaces are stripped from every
-// filename and subfolder name before any path is built, and names that collide
-// within one run get a numeric suffix instead of overwriting each other.
-// folder_path itself is user-selected and not sanitized; under a server file
-// sandbox it, and every subfolder, must resolve inside the sandbox root.
-//
-// Writes: sequential, one file at a time, on the node's own async task — no
-// per-file spawn. Each file lands via a same-directory temp file + rename, so
-// an interrupted run leaves at most one stray temp file, never a truncated
-// file at its real target path.
-//
-// Output: { saved, count, folder, skipped, errors }. A run that writes nothing
-// and skips nothing fails with SAVE_FAILED.
+// Output: { saved, count, folder, skipped, errors }. Fails with SAVE_FAILED when
+// nothing is saved or skipped.
 
 use async_trait::async_trait;
 use serde_json::{json, Value};

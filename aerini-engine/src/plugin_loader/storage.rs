@@ -36,31 +36,12 @@ const STORAGE_MAX_KEYS_PER_SCOPE: i64 = 10_000;
 /// `interface storage`'s own doc comment in `wit/node.wit`.
 const STORAGE_MAX_SCOPE_BYTES: i64 = 5 * 1024 * 1024;
 
-/// Bounded, host-provided key-value storage backing the WIT `storage`
-/// import — one `PluginStorage` per `plugin_dir`, opened lazily and cached
-/// (see [`PluginLoader::plugin_storage`]), shared via `Arc` across every
-/// [`WasmPluginNode`] loaded from that directory. `r2d2::Pool` is
-/// `Send + Sync` and cheap to clone, matching `Engine`'s own sharing model
-/// elsewhere in this module — the same `rusqlite` + `r2d2`/`r2d2_sqlite`
-/// stack already used by `crate::db::WorkflowDb`, reused here rather than
-/// adding a new storage-backend dependency.
+/// Key-value store behind the WIT `storage` import, one per `plugin_dir`, shared by
+/// every [`WasmPluginNode`] loaded from it.
 ///
-/// **Scoped per plugin type-id**, not per placed node instance: every
-/// execution of a given plugin, across every workflow and every
-/// placement, reads and writes the same key space. Resolved this way over
-/// per-node-instance scoping because (a) it needs zero new plumbing —
-/// `WasmPluginNode` already carries `type_id`, while node-instance scoping
-/// would need additions to `node-input.params`'s shape that nothing else
-/// here requires, and (b) it matches this capability's own framing as "a
-/// safe substitute for real filesystem access" (see `plugin_loader`'s own
-/// module-level doc comment) — a plugin's own app-data directory, on a
-/// real filesystem, wouldn't vary by which workflow node happens to be
-/// calling into it either. A plugin author who wants isolation between
-/// two placements of their own node type must namespace their own keys
-/// (e.g. fold a config value into the key) — documented on `interface
-/// storage`. Revisit as per-node-instance scoping if shared state across
-/// placements proves to cause real collisions in practice, not guessed at
-/// here.
+/// Keys are scoped per plugin type-id, not per placed node: all workflows and
+/// placements share them, as a plugin's data directory would. A plugin that needs
+/// isolation must namespace its keys.
 pub(super) struct PluginStorage {
     pool: r2d2::Pool<SqliteConnectionManager>,
 }

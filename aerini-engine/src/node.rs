@@ -1,30 +1,16 @@
 //! `Node` trait and registry.
 //!
-//! Every node type in the canvas implements [`Node`]. The trait is object-safe via
-//! `async_trait` — the executor holds `Arc<dyn Node>` and dispatches through it.
+//! To add a node:
+//! 1. Implement [`Node`].
+//! 2. Register it in [`crate::nodes::register_builtins`].
+//! 3. Add its icon to `NODE_ICONS` in `src/utils.ts`.
 //!
-//! # Implementing a node
+//! [`NodePorts`] defaults to one `"input"` and one `"output"` port; routing nodes override
+//! `ports()`. An input's [`PortArity`] is `Single` unless set to `Multi`, and violations
+//! reject the workflow before it runs.
 //!
-//! 1. Implement [`Node`] on a unit struct (or a struct holding shared state).
-//! 2. Call `registry.register(Arc::new(YourNode))` in [`crate::nodes::register_builtins`].
-//! 3. Add the icon entry to `src/utils.ts` → `NODE_ICONS`.
-//!
-//! That is the complete surface — no other files require changes.
-//!
-//! # Port layout
-//!
-//! [`NodePorts`] describes which connectors a node exposes. The default is one input
-//! (`"input"`, left) and one output (`"output"`, right). Nodes with conditional routing
-//! (e.g. `if_condition`, `switch`) override `ports()` to add named output ports.
-//! Each input port carries a [`PortArity`]: `Single` (the default) accepts one wire, `Multi`
-//! accepts many. The engine rejects a workflow that violates it before a run starts.
-//!
-//! # Dynamic ports
-//!
-//! Nodes whose port count changes based on user config (e.g. `save_to_folder`,
-//! `collect_files`) override `is_dynamic_ports()` to return `true` and implement
-//! `ports_from_config()`. The frontend uses these to rebuild ports live as config
-//! changes. All existing nodes use the default static `ports()` path.
+//! Nodes whose ports depend on config return `true` from `is_dynamic_ports()` and
+//! implement `ports_from_config()`.
 
 use async_trait::async_trait;
 use serde_json::Value;

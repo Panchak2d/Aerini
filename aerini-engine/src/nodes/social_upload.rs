@@ -1,32 +1,14 @@
 // Social Upload Node
 //
-// Uploads media contract files to YouTube, Instagram, or TikTok.
+// Uploads media contract files to YouTube, Instagram or TikTok.
 //
-// Behavior:
-//   - Every input is validated before any sign-in starts: platform, title,
-//     privacy, client id and secret, and each file entry. A bad value fails
-//     fast instead of opening a browser first.
-//   - Instagram publishes from a public http(s) URL given as the file's
-//     `data`; base64 data cannot be sent to it.
-//   - TikTok uploads in 10 MB chunks (the API's minimum is 5 MB); files under
-//     10 MB go up as a single chunk. A chunk is retried up to 3 times for a
-//     network error, 408, 429 or 5xx; any other 4xx fails at once.
-//   - YouTube uses the resumable protocol with the whole file in one request.
-//   - Request timeouts scale with the amount of data sent.
-//   - The node fails when no file was uploaded. When some files uploaded and
-//     others failed, it succeeds and lists the failures in `errors`.
-//   - Sign-in and token storage are handled by oauth_listener.
-//
-// Endpoints:
-//   YouTube:   POST https://www.googleapis.com/upload/youtube/v3/videos
-//                   ?uploadType=resumable&part=snippet,status  (Location header),
-//              then PUT the bytes to that session URL
-//   Instagram: GET  https://graph.instagram.com/{version}/me
-//              POST {graph}/{profile_id}/media, GET {graph}/{container}?fields=status_code,
-//              POST {graph}/{profile_id}/media_publish
-//   TikTok:    POST https://open.tiktokapis.com/v2/post/publish/video/init/
-//              PUT  {upload_url}  (returned by init, Content-Range per chunk)
-//              POST https://open.tiktokapis.com/v2/post/publish/status/fetch/
+// - All inputs are validated before sign-in, so a bad value never opens a browser.
+// - Instagram needs a public http(s) URL as the file's `data`, not base64.
+// - TikTok uploads in 10 MB chunks; network errors, 408, 429 and 5xx are retried
+//   up to 3 times.
+// - YouTube uses the resumable protocol with the whole file in one request.
+// - The node fails only when no file uploaded; partial failures are listed in `errors`.
+// - Sign-in and token storage live in oauth_listener.
 
 use async_trait::async_trait;
 use once_cell::sync::Lazy;

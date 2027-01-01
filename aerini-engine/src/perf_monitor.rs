@@ -1,28 +1,12 @@
-//! Performance aggregation that outlives a run, one layer above
-//! `mem_tracking`'s per-run allocator groups.
+//! Keeps per-run memory numbers after a run ends.
 //!
-//! `mem_tracking::snapshot()` is empty once a run ends, because its groups drop
-//! with the run's future. This module samples that snapshot while a run is in
-//! flight and freezes a [`PerformanceReport`] when the run finishes, so a UI can
-//! keep showing the numbers afterwards.
+//! `mem_tracking` drops its groups with the run's future, so this module samples them
+//! while a run is in flight and freezes a [`PerformanceReport`] when it finishes.
+//! Figures are allocator-attributed bytes, not process RSS.
 //!
-//! # Key
-//!
-//! Live and recent entries are keyed by `workflow_id`, the same key
-//! `mem_tracking` uses. Concurrent runs of one workflow id share one live entry:
-//! the later run replaces the earlier one's entry, and each run still writes
-//! its own report when it ends. A caller that needs a per-execution identity
-//! (the `performance_reports` table) supplies its own row id when it persists.
-//!
-//! # Metric
-//!
-//! Allocator-attributed bytes from `mem_tracking`, not process RSS.
-//! [`PerformanceReport`] is flat because only one metric is collected.
-//!
-//! # Status
-//!
-//! [`PerfStatus`] reuses `run_history`'s status values. A run dropped before it
-//! finishes (task abort, host shutdown) writes no report.
+//! Live entries are keyed by `workflow_id`: concurrent runs of one workflow share an
+//! entry, but each writes its own report. A run dropped before finishing (abort,
+//! shutdown) writes none.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};

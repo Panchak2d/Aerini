@@ -903,26 +903,12 @@ mod tests {
         cleanup(&path);
     }
 
-    /// Appending while `get_next_seq`'s seq lookup fails must return
-    /// WRITE_ERROR and write nothing, never silently insert at a
-    /// wrongly-defaulted seq.
+    /// A failed `MAX(seq)` lookup must return WRITE_ERROR and write nothing, never
+    /// insert at a defaulted seq.
     ///
-    /// SQLite triggers don't fire on SELECT, so the trigger technique used by
-    /// `write_reports_failure_and_preserves_data_when_delete_fails` above
-    /// can't force get_next_seq's `SELECT MAX(seq)` to fail on its own while
-    /// leaving the following INSERT able to succeed. Instead, this installs
-    /// a `rusqlite` authorizer (`Connection::authorizer`, "hooks" feature,
-    /// dev-only — see Cargo.toml) on the pool's one warmed connection that
-    /// denies read access to `ai_memory.seq` specifically: that fails the
-    /// `SELECT ... MAX(seq) ...` lookup (which reads that column), while the
-    /// later `INSERT` — which writes `seq` but never reads it — is untouched
-    /// by the denial and would still succeed if reached.
-    ///
-    /// That specificity is what makes this test discriminate a
-    /// silently-defaulting seq lookup from one that fails cleanly under the
-    /// exact same authorizer: code that swallows the SELECT failure would
-    /// still execute the INSERT, succeeding with a wrongly-defaulted seq of
-    /// 0; code that propagates the error never reaches the INSERT.
+    /// SQLite triggers don't fire on SELECT, so a `rusqlite` authorizer on the pool's
+    /// connection denies reads of `ai_memory.seq`. The lookup fails while the INSERT,
+    /// which only writes `seq`, would still succeed if reached.
     #[tokio::test]
     async fn append_fails_cleanly_when_seq_lookup_errors() {
         let path = temp_db_path("append_seq_lookup_fails");

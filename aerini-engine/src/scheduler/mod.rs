@@ -1,23 +1,8 @@
 //! Background scheduler daemon.
 //!
-//! [`SchedulerDaemon`] manages a map of active jobs. Each job runs in its own `tokio::spawn`
-//! task. The daemon is started once at app launch and persists for the application lifetime.
-//!
-//! # Trigger kinds
-//!
-//! | Kind | Behaviour |
-//! |------|-----------|
-//! | `Interval` | Sleep N seconds, run, repeat |
-//! | `Cron` | Parse expression, sleep until next boundary, run, repeat |
-//! | `Once` | Sleep until target UTC time, run once, mark done |
-//! | `Webhook` | Bind TCP port, wait for an HTTP request, check its secret, run, re-arm |
-//! | `Plugin` | Run once per event from a trigger plugin |
-//! | `Manual` | Not schedulable; `start_job` returns `NotSchedulable` |
-//!
-//! # `SchedulerDb` trait
-//!
-//! The daemon persists job state through [`SchedulerDb`]: `WorkflowDb` (SQLite) in the
-//! desktop app, `MemSchedulerDb` (in-memory) in `aerini-server` single-workflow mode.
+//! [`SchedulerDaemon`] runs each active job in its own `tokio::spawn` task for the
+//! life of the application. Job state persists through [`SchedulerDb`]: SQLite
+//! (`WorkflowDb`) on desktop, `MemSchedulerDb` in `aerini-server` single-workflow mode.
 
 pub mod job;
 mod runner;

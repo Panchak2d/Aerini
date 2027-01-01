@@ -178,38 +178,14 @@ pub(super) fn check_query_for_inline_values(query: &str) -> Option<String> {
 
 // ── Read-only query enforcement ────────────────────────────
 //
-// Shared by all three SQL backends (sqlite, postgres, mysql) so the "query"
-// operation's read-only guarantee can't drift out of sync between them: a
-// first-keyword-only check is bypassable via `WITH x AS (SELECT 1) DELETE
-// FROM users` (legal SQL: a WITH clause may prefix SELECT, INSERT, UPDATE, or
-// DELETE, per SQLite/ANSI SQL's own CTE grammar).
+// Shared by the sqlite, postgres and mysql "query" operation. Allowlist: a bare
+// SELECT, or a WITH clause whose CTE bodies and final statement are all SELECT.
 //
-// Design: an allowlist, not a denylist. Only a bare SELECT, or a WITH clause
-// whose every CTE body AND final statement are (recursively) SELECT, passes.
-// Everything else is rejected — an allowlist of exactly one accepted shape
-// can't leave a gap the way enumerating every dangerous keyword
-// (INSERT/UPDATE/DELETE/DROP/TRUNCATE/PRAGMA/ATTACH/...) could.
+// CTE bodies are checked because PostgreSQL allows data-modifying CTEs:
+// `WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x` deletes rows.
 //
-// The recursion into each CTE body (not just the trailing keyword) exists
-// because PostgreSQL supports data-modifying CTEs — `WITH x AS (DELETE FROM t
-// RETURNING *) SELECT * FROM x` is valid, real Postgres syntax that performs a
-// DELETE even though the clause's own trailing keyword is SELECT (verified
-// against PostgreSQL's own docs: "You can use data-modifying statements
-// (INSERT, UPDATE, DELETE, or MERGE) in WITH"). Checking only the keyword
-// after the WITH clause is not sufficient once postgres is in scope.
-// SQLite/MySQL don't support data-modifying CTE bodies, so this recursion is
-// a no-op for those two backends — any such body would fail their own SQL
-// parser as invalid syntax regardless of this check.
-//
-// Recursion depth is capped (`MAX_CTE_NESTING_DEPTH`): a `query` string is
-// workflow data, which can originate from an untrusted imported file, so an
-// unbounded parser here would be a stack-overflow DoS. Real CTE nesting is at
-// most a handful of levels; 32 is generous headroom.
-//
-// Any parse failure while walking a WITH clause (malformed CTE list, unclosed
-// string/paren, depth exceeded) is also rejected — fail closed, since this
-// function's entire purpose is to gate write access and an ambiguous input must
-// never be assumed safe.
+// Fails closed on any parse error. Nesting is capped at `MAX_CTE_NESTING_DEPTH`
+// because query text can come from an imported file and could overflow the stack.
 
 const MAX_CTE_NESTING_DEPTH: u32 = 32;
 

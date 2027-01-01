@@ -14,29 +14,12 @@
  *     data-theme="light"
  *   ></script>
  *
- * Two secrets, two different jobs (both are visible in page source by
- * construction — same exposure the Webhook node's own config description
- * already accepts):
- *   - data-secret: fires the workflow's Webhook trigger via the server's
- *     /api/widget/:workflow_id/trigger relay (see aerini-server's
- *     routes/widget.rs for why a relay is needed instead of POSTing the
- *     browser straight at the webhook port).
- *   - data-token: a *read*-scoped API token, ACL'd to this one workflow
- *     (POST /api/tokens then POST /api/tokens/:id/workflows/:workflow_id),
- *     used only to read this workflow's reply over /api/events (SSE).
+ * data-secret fires the workflow's Webhook trigger through the server relay;
+ * data-token is a read-scoped API token limited to this workflow, used to read
+ * the reply from /api/events (SSE). Both are visible in page source.
  *
- * Message flow does NOT use the trigger POST's own HTTP response — the
- * workflow runs in the background and the reply arrives later as a
- * `scheduler-status` SSE event. See the matching doc comment at the top of
- * the desktop app's src/panels/ChatPanel.ts for the full discrepancy
- * writeup against the webhook node's actual (always-"OK") behavior.
- *
- * Zero external dependencies, no build step. Markdown rendering is
- * deliberately NOT implemented here (unlike the desktop Chat Panel, which
- * uses `marked` + `DOMPurify`) — pulling in a markdown lib would break the
- * zero-dependency, single-file, no-build constraint this widget is built
- * under. Replies render as plain, HTML-escaped text with line breaks
- * preserved; this is a deliberate scope reduction, not a dropped bug.
+ * Replies render as escaped plain text: no Markdown, to stay a single file with
+ * no dependencies.
  */
 (function () {
   "use strict";
