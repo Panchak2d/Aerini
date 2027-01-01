@@ -175,7 +175,7 @@ libc = "0.2"
 # tauri-plugin-opener uses on desktop and the zbus 4 copy keyring uses. "tokio" runs the
 # connection on the caller's tokio runtime; "proxy" enables zbus::proxy.
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "6.10", default-features = false, features = ["tokio", "proxy"] }
+zbus = { version = "6.12", default-features = false, features = ["tokio", "proxy"] }
 
 [dev-dependencies]
 tokio = { version = "1.0", features = ["test-util"] }

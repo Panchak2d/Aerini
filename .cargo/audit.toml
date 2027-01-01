@@ -25,11 +25,13 @@ ignore = [
     "RUSTSEC-2026-0441",
     # RUSTSEC-2026-0543: chrono unmaintained. No patched version exists; chrono is a direct dependency.
     "RUSTSEC-2026-0543",
-    # RUSTSEC-2026-0724, -0740, -0741: zbus/zvariant denial of service by another D-Bus peer.
-    # Ignored only for zbus 4 and zvariant 4 under keyring 3 (Linux keychain), which have no fixed
-    # release; the peer has to be on the user's own session bus. scripts/tests/test_deny_config.py
-    # fails if any other copy drops below its fix. Remove once keyring resolves to a patched zbus.
+    # RUSTSEC-2026-0724, -0740, -0741 (D-Bus peer denial of service) and -0752 (service deadlock):
+    # ignored only for zbus 4 / zvariant 4 under keyring 3 (Linux keychain), which have no fixed
+    # release. 0724-0741 need a peer on the user's own session bus; 0752 affects D-Bus services,
+    # and keyring is only a client. scripts/tests/test_deny_config.py fails if any other copy
+    # drops below its fix. Remove once keyring resolves to a patched zbus.
     "RUSTSEC-2026-0724",
     "RUSTSEC-2026-0740",
     "RUSTSEC-2026-0741",
+    "RUSTSEC-2026-0752",
 ]

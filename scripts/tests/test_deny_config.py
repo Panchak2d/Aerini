@@ -6,7 +6,7 @@ from helpers import SCRIPTS
 ROOT = SCRIPTS.parent
 # First release of each major line that clears the D-Bus advisories in the ignore list.
 # Major 4, which keyring pulls in, has none.
-DBUS_FIXES = {"zbus": {5: (5, 19, 2), 6: (6, 10, 0)}, "zvariant": {5: (5, 15, 2)}}
+DBUS_FIXES = {"zbus": {5: (5, 19, 3), 6: (6, 12, 0)}, "zvariant": {5: (5, 15, 2)}}
 
 
 def ignored_ids(path):
