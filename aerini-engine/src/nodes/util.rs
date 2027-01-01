@@ -399,27 +399,11 @@ mod traverse_dotpath_tests {
     }
 }
 
-/// Returns every `(node_id, output)` pair from `context.node_outputs` in a
-/// deterministic order, instead of the raw `HashMap`'s unspecified (and
-/// empirically randomized, per `RandomState`) iteration order.
+/// `context.node_outputs` in deterministic order. Use this instead of iterating the
+/// `HashMap`, so "most recent", "first found" and array order match between runs.
 ///
-/// Callers must use this instead of iterating `context.node_outputs`
-/// directly: `output_node.rs`, `json_node.rs`, `text_splitter.rs`,
-/// `merge.rs`, and `loop_node.rs` all rely on it so that "most recent",
-/// "first found", and "array order" semantics stay identical between runs
-/// of the same workflow, rather than depending on the raw `HashMap`'s
-/// unspecified (and empirically randomized, per `RandomState`) iteration
-/// order.
-///
-/// Ordering: nodes appear in `context.execution_order` order (see
-/// `ExecutionState::mark_succeeded` in `context.rs` — completion order, with
-/// a node that completes more than once, e.g. a loop body node re-run each
-/// iteration, moved to the position of its *most recent* completion rather
-/// than duplicated). Any `node_outputs` entry with no corresponding
-/// `execution_order` entry (a context built directly — e.g. by a test, or by
-/// any future caller that populates `node_outputs` without going through the
-/// executor) is appended afterward, sorted by node id, so the result is
-/// always fully deterministic and never silently drops an entry.
+/// Order follows `context.execution_order` (a re-run node moves to its latest
+/// completion). Outputs missing from it are appended sorted by node id.
 pub fn ordered_node_outputs(context: &ExecutionContext) -> Vec<(String, Value)> {
     ordered_node_outputs_where(context, |_| true)
 }
@@ -664,27 +648,14 @@ fn check_ssrf_ip_impl(ip: std::net::IpAddr, allow_local: bool) -> Result<(), Str
     Ok(())
 }
 
-/// SSRF protection for a pre-parsed host and port.
+/// SSRF check for a parsed host and port: IP literals are checked directly, domains
+/// against the block list and every resolved address.
 ///
-/// For IP literals: validates directly via `check_ssrf_ip`.
-/// For domain names: checks the static block list then resolves via DNS and
-/// validates every returned address.
-///
-/// This is an early check that gives a clear error before any request is
-/// built. It does not by itself stop DNS rebinding: a DNS server can answer
-/// with a public address here and a private one when the connection is made.
-/// Clients built with [`guarded_client_builder`] close that gap by running the
-/// same address filter inside the connector, so the address that is validated
-/// is the address that is dialled. Redis, SMTP and custom S3 endpoints get the
-/// same filter through their own connection hooks (`resolve_validated_addrs`).
-/// Plugin `wasi:http` requests are pinned the same way (`plugin_http`).
-/// Postgres connections are given the validated address as sqlx's `hostaddr`,
-/// which is dialled while the host name is still used for TLS. MySQL has no
-/// such setting in sqlx 0.9, so the validated IP is passed as the host, except
-/// under `VERIFY_IDENTITY`, where the name must stay for the certificate check
-/// and is not pinned: a rebound host fails the handshake, but the TCP connect
-/// itself still reaches the rebound address, and a host-level egress firewall
-/// is the only control for that (see `database::pool::check_sqlx_target`).
+/// This early check does not stop DNS rebinding; the connection must use the validated
+/// address. [`guarded_client_builder`], `resolve_validated_addrs`, `plugin_http` and
+/// Postgres `hostaddr` do that. MySQL with `VERIFY_IDENTITY` cannot be pinned (the name
+/// is needed for the certificate), so only an egress firewall covers a rebound TCP
+/// connect (see `database::pool::check_sqlx_target`).
 pub async fn check_host_ssrf(host: url::Host<&str>, port: u16, policy: SsrfPolicy) -> Result<(), String> {
     check_host_ssrf_impl(host, port, policy.allow_local()).await
 }

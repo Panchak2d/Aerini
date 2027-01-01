@@ -1,36 +1,15 @@
-//! 5-field cron expression parser.
+//! 5-field cron expression parser: `minute hour day-of-month month day-of-week`.
 //!
-//! Supported syntax: `minute hour day-of-month month day-of-week`
+//! Supports `*`, ranges (`1-5`), steps (`*/15`, `0-30/5`), lists (`1,3,5`), month and
+//! weekday names (case-insensitive, `7` is also Sunday) and the `@hourly`, `@daily`,
+//! `@weekly`, `@monthly`, `@yearly`, `@annually` macros.
 //!
-//! - Wildcards: `*`
-//! - Ranges: `1-5`
-//! - Step values: `*/15`, `0-30/5`
-//! - Lists: `1,3,5`
-//! - Named weekdays: `MON`–`SUN` (day-of-week field only, case-insensitive)
-//! - Named months: `JAN`–`DEC` (month field only, case-insensitive)
-//! - Day-of-week `7` is Sunday, same as `0`
-//! - Macros: `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`, `@annually`
+//! Day matching follows Vixie cron: when both day fields are restricted (neither starts
+//! with `*`), a day matches if either does, so `0 9 1 * MON` runs on the 1st and every
+//! Monday. Otherwise both must match.
 //!
-//! Every value is range-checked when the expression is parsed, so a bad value
-//! (for example minute `75`) fails immediately with a message naming the field.
-//! Day matching follows Vixie cron. The month must always match. When both
-//! day-of-month and day-of-week are restricted (neither field starts with `*`),
-//! a day matches if *either* does, so `0 9 1 * MON` runs on the 1st and on every
-//! Monday. If either field starts with `*` (including `*/2`), both must match.
-//!
-//! # Entry point
-//!
-//! [`next_cron_delay_secs`] takes an expression string and a reference time,
-//! and returns the number of whole seconds until the next matching minute
-//! boundary. The scheduler calls this after each successful run to compute
-//! `next_run_at`.
-//!
-//! The delay is measured from `now` truncated to the second, so waking after
-//! exactly that many seconds is never earlier than the target minute.
-//!
-//! Returns `Err(String)` if the expression cannot be parsed or never matches.
-//! The scheduler propagates this as a `SchedulerError::Other` and marks the
-//! job as errored.
+//! [`next_cron_delay_secs`] returns whole seconds from `now` (truncated to the second)
+//! to the next matching minute, or `Err` if the expression is invalid or never matches.
 
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 

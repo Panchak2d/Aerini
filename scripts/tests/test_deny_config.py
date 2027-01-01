@@ -4,6 +4,9 @@ import unittest
 from helpers import SCRIPTS
 
 ROOT = SCRIPTS.parent
+# First release of each major line that clears the D-Bus advisories in the ignore list.
+# Major 4, which keyring pulls in, has none.
+DBUS_FIXES = {"zbus": {5: (5, 19, 3), 6: (6, 12, 0)}, "zvariant": {5: (5, 15, 2)}}
 
 
 def ignored_ids(path):
@@ -18,6 +21,18 @@ class DenyConfigTest(unittest.TestCase):
             ignored_ids(ROOT / "deny.toml"),
             ignored_ids(ROOT / ".cargo" / "audit.toml"),
         )
+
+    def test_dbus_crates_with_a_fixed_release_are_locked_to_it(self):
+        with open(ROOT / "Cargo.lock", "rb") as handle:
+            packages = tomllib.load(handle)["package"]
+        for package in packages:
+            fixes = DBUS_FIXES.get(package["name"], {})
+            if not fixes:
+                continue
+            version = tuple(map(int, package["version"].split(".")))
+            if version[0] in fixes:
+                with self.subTest(crate=package["name"], version=package["version"]):
+                    self.assertGreaterEqual(version, fixes[version[0]])
 
 
 if __name__ == "__main__":

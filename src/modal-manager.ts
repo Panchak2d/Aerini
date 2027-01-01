@@ -368,27 +368,10 @@ function resolvePorts(typeId: string): { inputs: Array<{id:string;label:string;p
 }
 
 /**
- * Maps an n8n output-connection array index to the real Aerini output port id
- * for the given (already-mapped) Aerini node type.
- *
- * If/Switch get explicit index→port mapping because n8n's connection format
- * only carries a bare array index, not a port name — verified against
- * if_condition.rs (ports() defines on_true before on_false, matching n8n's own
- * documented "two outputs labeled True and False", index 0 = True) and
- * switch.rs (case_1..case_8 + default). n8n's Switch node assigns sequential
- * rule outputs to sequential indices (rule 1 = output 0, rule 2 = output 1,
- * ...) and places its optional "Extra Output" fallback one index past the
- * last rule (docs.n8n.io/integrations/builtin/core-nodes/n8n-nodes-base.switch)
- * — so any index at or beyond Aerini's 8 case ports (including that fallback
- * slot) is mapped to "default", the only remaining valid port. This is a
- * best-effort index mapping only: it does not translate n8n's actual
- * match/condition config into Aerini's `cases`/`default_port` config field
- * (a separate, larger translation — n8n's rule shape varies per node version
- * and isn't parsed here).
- *
- * Every other node type uses its real output port id at that array index,
- * falling back to the first known output port, or "output" if the type has
- * no registered descriptor at all.
+ * Maps an n8n output index to an Aerini port id. n8n connections carry no port
+ * names: If is (true, false); Switch outputs follow rule order, and any index past
+ * case_8, including the fallback, maps to "default". n8n match conditions are not
+ * translated. Other types use their port at that index, else the first, else "output".
  */
 function n8nOutputPortId(typeId: string, portIdx: number): string {
   if (typeId === NODE_IDS.IF_CONDITION) {

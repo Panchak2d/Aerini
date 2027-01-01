@@ -774,7 +774,7 @@ Treat this zip like a credentials file: do not commit it to version\n\
          |---|---|---|\n\
          | Shell Command | `--allow-shell` | Executes arbitrary OS commands as the container's `aerini` user (no elevated capabilities, but full command execution within the container). |\n\
          | Code (JS) | `--allow-code` | Spawns a Node.js subprocess as the container's `aerini` user. |\n\
-         | Database | `--allow-database` | Connects to PostgreSQL/MySQL/SQLite/Redis; SSRF surface and RUSTSEC-2023-0071 (RSA timing side-channel in sqlx-mysql). |\n",
+         | Database | `--allow-database` | Connects to PostgreSQL/MySQL/SQLite/Redis; SSRF surface. |\n",
         ver       = env!("CARGO_PKG_VERSION"),
         name      = name,
         trigger   = trigger,
@@ -880,8 +880,7 @@ Treat this zip like a credentials file:\n\
          --allow-code      Code (JS): spawns a Node.js subprocess as the server\n\
          \x20                 process's own user.\n\
          --allow-database  Database: connects to PostgreSQL/MySQL/SQLite/Redis;\n\
-         \x20                 SSRF surface and RUSTSEC-2023-0071 (RSA timing\n\
-         \x20                 side-channel in sqlx-mysql).\n\
+         \x20                 SSRF surface.\n\
          \n\
          DESKTOP NOTIFICATION NODES\n\
          --------------------------\n\

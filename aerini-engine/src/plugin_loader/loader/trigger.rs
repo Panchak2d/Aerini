@@ -48,30 +48,13 @@ impl PluginLoader {
         self.trigger_compile_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Trigger-engine counterpart to the read+compile+cache half of
-    /// `compile_and_link` -- same fingerprint-checked cache contract, against
-    /// `trigger_component_cache`/`trigger_engine` instead of
-    /// `component_cache`/`engine`. Stops short of linking: unlike the
-    /// sync path, a trigger-plugin instantiation attempt is inherently
-    /// speculative (any given `.wasm` file in the directory may not export
-    /// `aerini-node-with-trigger` at all), so the linker + `instantiate_async`
-    /// step lives in `resolve_trigger_instance` right where that outcome is
-    /// decided, not bundled in here.
+    /// Reads and compiles a trigger component, cached by file fingerprint in
+    /// `trigger_component_cache`. Linking happens in `resolve_trigger_instance`, since a
+    /// `.wasm` file may not export `aerini-node-with-trigger` at all.
     ///
-    /// For [`resolve_trigger_instance`](Self::resolve_trigger_instance)'s
-    /// already-async call path, run concurrently with every other trigger's
-    /// live event stream on the same runtime: a cache miss offloads the
-    /// actual `read` + `Component::new` (CPU-bound, can take tens of
-    /// milliseconds for a real component) onto the blocking thread pool via
-    /// `spawn_blocking`, cloning `trigger_engine` into the closure (cheap --
-    /// internally `Arc`-backed) rather than borrowing `self`, so compiling
-    /// one trigger plugin never stalls the async reactor thread everything
-    /// else is scheduled on. The cache lookup and insert stay on the
-    /// calling task either side of the offloaded work -- both are fast and
-    /// don't need to move. See
-    /// [`compile_trigger_component_sync`](Self::compile_trigger_component_sync)
-    /// for the counterpart [`load_plugin`](Self::load_plugin)'s synchronous
-    /// call path uses instead, since it cannot `.await` this one.
+    /// A cache miss compiles on the blocking pool so the reactor is not stalled.
+    /// [`compile_trigger_component_sync`](Self::compile_trigger_component_sync) is the
+    /// variant for the synchronous [`load_plugin`](Self::load_plugin) path.
     pub(super) async fn compile_trigger_component(&self, path: &Path) -> Result<wasmtime::component::Component, PluginLoadError> {
         let meta = std::fs::metadata(path)?;
         let fingerprint = (meta.modified().ok(), meta.len());
@@ -244,34 +227,18 @@ impl PluginLoader {
         }
     }
 
-    /// Resolves `type_id` to a trigger-capable plugin under `dir`, starts its
-    /// event stream (`trigger.events(config)`, called exactly once, per
-    /// `wit/node.wit`'s own contract), and hands events back as plain JSON
-    /// strings (`trigger-event.data`) over a channel -- no wasmtime or
-    /// `bindgen!`-generated type crosses this boundary.
+    /// Starts the event stream of the trigger plugin `type_id` under `dir` and returns its
+    /// events as JSON strings over a channel.
     ///
-    /// The event pump runs on its own spawned task, returned alongside the
-    /// receiver so the caller can bind its lifetime to whatever owns the
-    /// receiver (e.g. abort it together with the job task that's draining
-    /// the channel) -- this function does not itself decide when the stream
-    /// should stop being read.
+    /// The pump is a spawned task, returned so the caller can tie it to the receiver's
+    /// lifetime. `Err` items are single read failures; the channel closes when the guest
+    /// ends the stream or traps.
     ///
-    /// The channel yields `Err(message)` for a single read failure (the
-    /// plugin instance is left as-is; a further `recv()` may still succeed)
-    /// and closes (`recv()` returns `None`) when the guest closes the
-    /// stream or the instance traps -- the caller decides whether to treat
-    /// closure as fatal for this job (see `scheduler/runner.rs`).
+    /// After `events()` returns, a guest running for [`PLUGIN_TRIGGER_STALL_LIMIT`] without
+    /// a host call or event is stopped (see [`StallTracker`]). Idling between events is fine.
     ///
-    /// Once `events()` has returned, a guest that executes for
-    /// [`PLUGIN_TRIGGER_STALL_LIMIT`] without a host call or a delivered event
-    /// is stopped and reported as an `Err` (see [`StallTracker`]); a trigger
-    /// idle between events is unaffected.
-    ///
-    /// The third element carries the latest next-fire time the guest reported
-    /// through `trigger-schedule` (validated by [`validate_next_fire`]), or
-    /// `None` if it has reported none. It is created fresh for each call, so a
-    /// restarted instance never inherits the previous instance's value, and it
-    /// is display-only: nothing here reads it to decide when to run.
+    /// The third element is the guest's latest reported next-fire time (see
+    /// [`validate_next_fire`]). It is per call and display-only.
     pub async fn start_trigger(
         &self,
         dir: &Path,

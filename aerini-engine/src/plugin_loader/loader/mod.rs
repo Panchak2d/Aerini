@@ -196,34 +196,11 @@ impl PluginLoader {
         })
     }
 
-    /// Returns the shared [`PluginStorage`] backing the WIT `storage`
-    /// import for every plugin loaded from `plugin_dir`, opening and
-    /// caching it on first use (a `plugin_dir` this loader hasn't seen
-    /// before), and simply returning the cached handle on every call
-    /// after that — matching `compile_and_link`'s own cache-then-reuse
-    /// shape for `component_cache`, including *not* holding the mutex
-    /// during the actual (I/O-bound) open: released after the initial
-    /// miss check, re-acquired only to insert, so two threads racing to
-    /// open the same never-before-seen `plugin_dir` concurrently don't
-    /// serialize behind one lock for the whole open — the same tolerated
-    /// "whichever insert wins" race `component_cache` already accepts for
-    /// a concurrent first compile of the same file.
+    /// Shared [`PluginStorage`] for `plugin_dir`, opened on first use and cached.
     ///
-    /// `plugin_dir` here is always a loaded plugin's own file's parent
-    /// directory (see [`load_plugin`](Self::load_plugin)'s call site),
-    /// which is the same path as the `plugin_dir` passed to
-    /// [`load_plugins`]/[`load_plugins_from_dir`](Self::load_plugins_from_dir)
-    /// in every real call path in this crate — installs place `.wasm`
-    /// files flat, directly in `plugin_dir`, with no subdirectories —
-    /// true for both single-file installs and pack members, which are
-    /// placed flat in the same directory as single-file installs.
-    ///
-    /// A failure to open the database (e.g. a read-only `plugin_dir`) is
-    /// logged once per distinct `plugin_dir` and does not fail plugin
-    /// loading — the affected [`WasmPluginNode`]s simply get no storage
-    /// handle, and every `storage.*` guest call degrades per
-    /// `wit/node.wit`'s own doc comment on `interface storage` instead of
-    /// blocking the plugin from loading and running otherwise.
+    /// The mutex is not held during the open, so concurrent first calls may both open and
+    /// the later insert wins. An open failure is logged once per directory and returns
+    /// `None`; the plugins still load without storage.
     fn plugin_storage(&self, plugin_dir: &Path) -> Option<Arc<PluginStorage>> {
         if let Some(existing) = self
             .storage_pools

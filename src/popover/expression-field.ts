@@ -1,8 +1,4 @@
-/**
- * Adds the data-insertion UI to a text field: a labelled "Insert data" button,
- * expression styling, a live preview line from the last run, a one-click
- * suggestion for a blank main field, and auto-open of the picker on focus.
- */
+/** Data insertion for a text field: the "Insert data" button, reference chips, last-run preview and suggestions. */
 
 import type { CanvasNode } from "../canvas/Node";
 import {
@@ -20,9 +16,6 @@ import { armPointMode, disarmPointMode } from "../point-mode";
 import { registerFieldDropTarget } from "../field-wire-drop";
 import { mountDescribeIt, type DescribeGraph } from "./describe-panel";
 
-/** Set to false to stop the picker opening by itself when an empty field is focused. */
-export const AUTO_OPEN_ON_FOCUS = true;
-
 /** Focus that arrives this soon after the form is built is the popover's own focus move, not the user's. */
 const PROGRAMMATIC_FOCUS_MS = 300;
 const PREVIEW_MAX = 160;
@@ -30,7 +23,20 @@ const PREVIEW_EXPANDED_MAX = 2000;
 /** Typed text is checked for a live-value match after this much idle time; pasted text at once. */
 const SMART_PASTE_IDLE_MS = 600;
 
+/** Oldest field is forgotten past this many, so dismissals do not pile up over a long session. */
+const DISMISSED_FIELDS_MAX = 200;
 const dismissedValues = new Map<string, Set<string>>();
+
+const mounted = new Map<HTMLElement, () => void>();
+
+/** Releases what mounted fields hold outside their own DOM. Call before removing them; `root` limits it to the fields inside it. */
+export function disposeExpressionUi(root?: Node): void {
+  for (const [host, dispose] of mounted) {
+    if (root && !root.contains(host)) continue;
+    mounted.delete(host);
+    dispose();
+  }
+}
 
 const ICON_ATTRS = `width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"`;
 const CLOSE_SVG = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>`;
@@ -57,7 +63,7 @@ export function mountExpressionUi(
   fieldKey = "",
 ): void {
   const mountedAt = Date.now();
-  const graph = () => (canvasEl as unknown as { __canvas?: SourceGraph }).__canvas;
+  const graph = () => (canvasEl as unknown as { __canvas?: CanvasLike }).__canvas;
 
   const bar = document.createElement("div");
   bar.className = "field-expr-bar";
@@ -75,7 +81,7 @@ export function mountExpressionUi(
   });
   bar.appendChild(btn);
 
-  mountDescribeIt(field, host, bar, node.data.id, () => graph() as unknown as DescribeGraph | undefined);
+  const cancelDescribe = mountDescribeIt(field, host, bar, node.data.id, () => graph() as unknown as DescribeGraph | undefined);
 
   const chip = document.createElement("button");
   chip.type = "button";
@@ -101,10 +107,9 @@ export function mountExpressionUi(
   refs.hidden = true;
   host.appendChild(refs);
 
-  const canvasObj = () => graph() as CanvasLike | undefined;
   /** Chips for plain references that point at another node on the canvas, in field order. */
   function chipRefs(): { ref: FieldReference; id: string; slot: number }[] {
-    const g = canvasObj();
+    const g = graph();
     const out: { ref: FieldReference; id: string; slot: number }[] = [];
     if (!g) return out;
     const byName = new Map<string, string>();
@@ -119,7 +124,7 @@ export function mountExpressionUi(
   function referenced(): Map<string, number> {
     return new Map(chipRefs().map((c) => [c.id, c.slot] as const));
   }
-  const highlight = (m: Map<string, number> | null) => canvasObj()?.setRefHighlights?.(m, node.data.id);
+  const highlight = (m: Map<string, number> | null) => graph()?.setRefHighlights?.(m, node.data.id);
 
   /** Drops one reference from the text. Goes through the same value, selection and `input` event as a typed edit. */
   function removeReference(ref: FieldReference): void {
@@ -132,7 +137,7 @@ export function mountExpressionUi(
   }
 
   function refreshRefs(): void {
-    const g = canvasObj();
+    const g = graph();
     const chips = chipRefs();
     refs.replaceChildren();
     refs.hidden = chips.length === 0;
@@ -208,7 +213,7 @@ export function mountExpressionUi(
   }
 
   function armPoint(): void {
-    const g = canvasObj();
+    const g = graph();
     if (!g?.nodeIdAtEvent) return;
     const ups = getUpstreamNodes(g, node.data.id);
     armPointMode({
@@ -224,16 +229,16 @@ export function mountExpressionUi(
     });
   }
 
-  registerFieldDropTarget({
+  const unregisterDrop = registerFieldDropTarget({
     field,
     host,
-    sourceAt: (e) => canvasObj()?.outputPortNodeAtEvent?.(e) ?? null,
+    sourceAt: (e) => graph()?.outputPortNodeAtEvent?.(e) ?? null,
     accepts: (id) => {
-      const g = canvasObj();
+      const g = graph();
       return !!g && getUpstreamNodes(g, node.data.id).some((u) => u.id === id);
     },
     drop: (id, openList) => {
-      const g = canvasObj();
+      const g = graph();
       const up = g ? getUpstreamNodes(g, node.data.id).find((u) => u.id === id) : undefined;
       if (!up) return;
       const main = mainResultExpr(up);
@@ -302,13 +307,12 @@ export function mountExpressionUi(
       preview.appendChild(more);
     }
     const target = p.nodeId ? g?.nodes.get(p.nodeId) : undefined;
-    const canvas = g as unknown as { revealNode?: (n: unknown) => void } | undefined;
-    if (target && canvas?.revealNode) {
+    if (target && g?.revealNode) {
       const reveal = document.createElement("button");
       reveal.type = "button";
       reveal.className = "field-expr-reveal";
       reveal.textContent = "Reveal node";
-      reveal.addEventListener("click", () => canvas.revealNode!(target));
+      reveal.addEventListener("click", () => g.revealNode!(target));
       preview.appendChild(reveal);
     }
   }
@@ -345,7 +349,6 @@ export function mountExpressionUi(
   }
 
   function refreshLive(): void {
-    if (!field.isConnected) return;
     const g = graph();
     const seen = dismissedValues.get(dismissKey);
     candidate = g ? findLiveCandidate(field.value, getUpstreamNodes(g, node.data.id), seen) : null;
@@ -356,7 +359,7 @@ export function mountExpressionUi(
     if (!candidate) return;
     const c = candidate;
     const next = field.value.replace(c.value, () => c.expr);
-    const owner = canvasObj();
+    const owner = graph();
     if (fieldKey && owner?.editNode) {
       owner.editNode(node, () => { (node.data.config as Record<string, unknown>)[fieldKey] = next; });
     }
@@ -371,7 +374,10 @@ export function mountExpressionUi(
   function dismissLive(): void {
     if (!candidate) return;
     let seen = dismissedValues.get(dismissKey);
-    if (!seen) dismissedValues.set(dismissKey, (seen = new Set()));
+    if (!seen) {
+      if (dismissedValues.size >= DISMISSED_FIELDS_MAX) dismissedValues.delete(dismissedValues.keys().next().value!);
+      dismissedValues.set(dismissKey, (seen = new Set()));
+    }
     if (seen.size >= SMART_PASTE_DISMISS_MAX) seen.clear();
     seen.add(candidate.value);
     candidate = null;
@@ -394,9 +400,12 @@ export function mountExpressionUi(
   }
 
   const refresh = () => { refreshPreview(); refreshChip(); refreshRefs(); };
-  const stopRunWatch = onRunOutputsChange(() => {
-    if (!field.isConnected) { stopRunWatch(); return; }
-    refreshPreview();
+  const stopRunWatch = onRunOutputsChange(refreshPreview);
+  mounted.set(host, () => {
+    stopRunWatch();
+    unregisterDrop();
+    cancelDescribe();
+    clearTimeout(idleTimer);
   });
   field.addEventListener("input", refresh);
   field.addEventListener("input", onFieldInput);
@@ -407,8 +416,8 @@ export function mountExpressionUi(
   });
   field.addEventListener("focus", () => {
     refresh();
-    if (Date.now() - mountedAt >= PROGRAMMATIC_FOCUS_MS) armPoint();
-    if (!AUTO_OPEN_ON_FOCUS || Date.now() - mountedAt < PROGRAMMATIC_FOCUS_MS) return;
+    if (Date.now() - mountedAt < PROGRAMMATIC_FOCUS_MS) return;
+    armPoint();
     const g = graph();
     if (field.value.trim() === "" && g && getUpstreamNodes(g, node.data.id).length > 0 && !isExpressionPickerOpen()) {
       showExpressionPicker(btn, field, node.data.id, canvasEl, { auto: true, fieldKey: fieldKey || undefined });

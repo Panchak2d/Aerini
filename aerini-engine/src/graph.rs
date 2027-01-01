@@ -1,28 +1,10 @@
-//! Execution graph — petgraph wrapper for workflow structure validation and ordering.
+//! petgraph wrapper for workflow structure validation and ordering.
 //!
-//! [`ExecutionGraph::build`] consumes a [`crate::model::Workflow`] and produces:
+//! [`ExecutionGraph::build`] produces the graph, a topological order that places
+//! `on_failure` targets after their source, and the entry nodes.
 //!
-//! - A `DiGraph<String, EdgeMeta>` (node IDs as weights).
-//! - A topological execution order (`topo_order`) in which an `on_failure` target comes
-//!   after the node that routes to it.
-//! - The set of entry nodes (no incoming edge and not an `on_failure` target).
-//!
-//! Errors returned by `build()`:
-//! - [`crate::error::EngineError::DuplicateNodeId`] — two nodes share an ID.
-//! - [`crate::error::EngineError::CycleDetected`] — workflow has a cycle.
-//! - [`crate::error::EngineError::UnknownNodeReference`] — an edge references a node ID
-//!   that does not exist in `workflow.nodes`.
-//! - [`crate::error::EngineError::UnreachableNode`] — a node no entry node can reach, by a wire or an `on_failure` route.
-//! - [`crate::error::EngineError::NoEntryNodes`] — every node has at least one incoming
-//!   edge; the executor would have no starting point.
-//!
-//! [`validate_port_arity`] is separate from `build()` because arity belongs to a node
-//! type's ports, and dynamic-port nodes derive theirs from config, so it needs the node
-//! registry that `build()` does not receive. The executors call it before `build()`.
-//!
-//! `reachable_from()` runs BFS to determine which nodes are reachable from a given start.
-//! The executor uses this to skip nodes that are downstream of a disabled or failing node
-//! when fallback routing is not configured.
+//! [`validate_port_arity`] is separate because dynamic-port nodes derive their ports
+//! from config, which needs the node registry. Executors call it before `build()`.
 
 use petgraph::algo::{is_cyclic_directed, toposort};
 use petgraph::graph::{DiGraph, NodeIndex};

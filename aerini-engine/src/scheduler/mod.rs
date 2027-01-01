@@ -1,23 +1,8 @@
 //! Background scheduler daemon.
 //!
-//! [`SchedulerDaemon`] manages a map of active jobs. Each job runs in its own `tokio::spawn`
-//! task. The daemon is started once at app launch and persists for the application lifetime.
-//!
-//! # Trigger kinds
-//!
-//! | Kind | Behaviour |
-//! |------|-----------|
-//! | `Interval` | Sleep N seconds, run, repeat |
-//! | `Cron` | Parse expression, sleep until next boundary, run, repeat |
-//! | `Once` | Sleep until target UTC time, run once, mark done |
-//! | `Webhook` | Bind TCP port, wait for an HTTP request, check its secret, run, re-arm |
-//! | `Plugin` | Run once per event from a trigger plugin |
-//! | `Manual` | Not schedulable; `start_job` returns `NotSchedulable` |
-//!
-//! # `SchedulerDb` trait
-//!
-//! The daemon persists job state through [`SchedulerDb`]: `WorkflowDb` (SQLite) in the
-//! desktop app, `MemSchedulerDb` (in-memory) in `aerini-server` single-workflow mode.
+//! [`SchedulerDaemon`] runs each active job in its own `tokio::spawn` task for the
+//! life of the application. Job state persists through [`SchedulerDb`]: SQLite
+//! (`WorkflowDb`) on desktop, `MemSchedulerDb` in `aerini-server` single-workflow mode.
 
 pub mod job;
 mod runner;
@@ -86,20 +71,8 @@ pub struct SchedulerDaemon {
     /// stop cannot slip between a start's status write and its job insert.
     lifecycle:     Mutex<()>,
     exec_locks:    Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
-    env_allowlist:      Option<Arc<std::collections::HashSet<String>>>,
-    shell_exec_disabled: bool,
-    code_exec_disabled:  bool,
-    database_exec_disabled: bool,
-    /// Unlocks admin-gated node options (e.g. `allow_raw_sql`). True only for a
-    /// single-tenant host; see `WorkflowExecutor::with_caller_is_admin`.
-    caller_is_admin: bool,
-    code_sandbox_enabled: bool,
-    code_max_memory_mb:   Option<u64>,
-    parallel_execution:   bool,
-    max_concurrent_nodes: usize,
-    run_semaphore:        Arc<Semaphore>,
-    server_max_duration_secs: Option<u64>,
-    file_sandbox_dir: Option<Arc<std::path::PathBuf>>,
+    options:       runner::RunOptions,
+    run_semaphore: Arc<Semaphore>,
     /// Directory `TriggerKind::Plugin` jobs resolve `type_id` against, via
     /// `PluginLoader::shared().start_trigger`. `None` (the default) means no
     /// plugin directory is configured for this scheduler — a `Plugin`
@@ -130,18 +103,8 @@ impl SchedulerDaemon {
             webhook_ports: Arc::new(Mutex::new(HashMap::new())),
             lifecycle:     Mutex::new(()),
             exec_locks:    Arc::new(Mutex::new(HashMap::new())),
-            env_allowlist: None,
-            shell_exec_disabled: false,
-            code_exec_disabled:  false,
-            database_exec_disabled: false,
-            caller_is_admin:     false,
-            code_sandbox_enabled: false,
-            code_max_memory_mb:   None,
-            parallel_execution:   false,
-            max_concurrent_nodes: 8,
-            run_semaphore:        Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_RUNS)),
-            server_max_duration_secs: None,
-            file_sandbox_dir: None,
+            options:       Default::default(),
+            run_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_RUNS)),
             plugin_dir: std::sync::RwLock::new(None),
             shutting_down: Arc::new(AtomicBool::new(false)),
             active_runs:   Arc::new(AtomicUsize::new(0)),
@@ -151,59 +114,59 @@ impl SchedulerDaemon {
 
     /// Restrict `{{$env.VAR}}` expressions to the listed variable names.
     pub fn with_env_allowlist(mut self, vars: Vec<String>) -> Self {
-        self.env_allowlist = Some(Arc::new(vars.into_iter().collect()));
+        self.options.env_allowlist = Some(vars.into_iter().collect());
         self
     }
 
     /// Disable Shell Command nodes for all workflows run by this scheduler.
     pub fn with_shell_disabled(mut self, disabled: bool) -> Self {
-        self.shell_exec_disabled = disabled;
+        self.options.shell_exec_disabled = disabled;
         self
     }
 
     /// Disable Code (JS) nodes for all workflows run by this scheduler.
     pub fn with_code_disabled(mut self, disabled: bool) -> Self {
-        self.code_exec_disabled = disabled;
+        self.options.code_exec_disabled = disabled;
         self
     }
 
     /// Disable Database nodes for all workflows run by this scheduler.
     /// Recommended for multi-tenant API deployments to reduce the SSRF surface.
     pub fn with_database_disabled(mut self, disabled: bool) -> Self {
-        self.database_exec_disabled = disabled;
+        self.options.database_exec_disabled = disabled;
         self
     }
 
     /// Grant admin-level node permissions to every run. Only for a single-tenant host.
     /// Default: `false`.
     pub fn with_caller_is_admin(mut self, is_admin: bool) -> Self {
-        self.caller_is_admin = is_admin;
+        self.options.caller_is_admin = is_admin;
         self
     }
 
     /// Set the memory cap (MB) for Code (JS) node subprocesses.
     /// Only effective on Linux with sandbox enabled; no-op on macOS/Windows.
     pub fn with_code_max_memory_mb(mut self, mb: Option<u64>) -> Self {
-        self.code_max_memory_mb = mb;
+        self.options.code_max_memory_mb = mb;
         self
     }
 
     /// Enable Code (JS) node sandboxing for all workflows run by this scheduler.
     pub fn with_code_sandbox(mut self, enabled: bool) -> Self {
-        self.code_sandbox_enabled = enabled;
+        self.options.code_sandbox_enabled = enabled;
         self
     }
 
     /// Enable parallel execution of independent branches for all workflows run by
     /// this scheduler. Mirrors `WorkflowExecutor::with_parallel_execution`. Default: false.
     pub fn with_parallel_execution(mut self, enabled: bool) -> Self {
-        self.parallel_execution = enabled;
+        self.options.parallel_execution = enabled;
         self
     }
 
     /// Maximum simultaneous node tasks in parallel mode. Default: 8.
     pub fn with_max_concurrent_nodes(mut self, limit: usize) -> Self {
-        self.max_concurrent_nodes = limit.max(1);
+        self.options.max_concurrent_nodes = limit.max(1);
         self
     }
 
@@ -220,13 +183,13 @@ impl SchedulerDaemon {
     /// Passed through to `WorkflowExecutor::with_server_max_duration_secs`; values are clamped
     /// to 10..=86400 seconds, the same range the executor applies.
     pub fn with_server_max_duration_secs(mut self, secs: Option<u64>) -> Self {
-        self.server_max_duration_secs = secs.map(|s| s.clamp(10, 86400));
+        self.options.server_max_duration_secs = secs.map(|s| s.clamp(10, 86400));
         self
     }
 
     /// Restrict File nodes to paths within `dir` for all workflows run by this scheduler.
     pub fn with_file_sandbox_dir(mut self, dir: std::path::PathBuf) -> Self {
-        self.file_sandbox_dir = Some(Arc::new(dir));
+        self.options.file_sandbox_dir = Some(dir);
         self
     }
 
@@ -272,7 +235,11 @@ impl SchedulerDaemon {
                 }
                 let fresh_next = self.compute_fresh_next_run(&row);
                 if let Some(next) = fresh_next {
-                    runner::update_next_run(&self.db, &row.workflow_id, &next);
+                    runner::warn_on_write_error(
+                        self.db.scheduler_update_next_run_at(&row.workflow_id, &next.to_rfc3339()),
+                        "next run time",
+                        &row.workflow_id,
+                    );
                 }
                 let armed = {
                     let _lifecycle = lock(&self.lifecycle);
@@ -295,7 +262,7 @@ impl SchedulerDaemon {
                         "message": format!("Failed to mark stale job stopped: {}", e)
                     }));
                 } else {
-                    self.db.scheduler_clear_next_run(&row.workflow_id).ok();
+                    self.clear_next_run(&row.workflow_id);
                     self.emit_stopped(&row.workflow_id, Some(&row));
                 }
             }
@@ -365,7 +332,7 @@ impl SchedulerDaemon {
         let armed = self.arm_job_internal(workflow_id, Some(trigger), true, &tokio::runtime::Handle::current());
         if armed.is_err() {
             // The port can be taken between the check above and the claim.
-            let _ = self.db.scheduler_set_status(workflow_id, "stopped");
+            self.set_stopped(workflow_id);
         }
         armed
     }
@@ -379,7 +346,7 @@ impl SchedulerDaemon {
             }
             lock(&self.webhook_ports).retain(|_, v| v != workflow_id);
             self.db.scheduler_set_status(workflow_id, "stopped")?;
-            self.db.scheduler_clear_next_run(workflow_id).ok();
+            self.clear_next_run(workflow_id);
             self.db.scheduler_get(workflow_id).ok().flatten()
         };
         self.emit_stopped(workflow_id, row.as_ref());
@@ -411,8 +378,8 @@ impl SchedulerDaemon {
         lock(&self.webhook_ports).clear();
         for (wf_id, handle) in jobs {
             handle.abort();
-            let _ = self.db.scheduler_set_status(&wf_id, "stopped");
-            let _ = self.db.scheduler_clear_next_run(&wf_id);
+            self.set_stopped(&wf_id);
+            self.clear_next_run(&wf_id);
         }
     }
 
@@ -466,34 +433,13 @@ impl SchedulerDaemon {
         fire_immediately: bool,
         rt:               &tokio::runtime::Handle,
     ) -> Result<(), SchedulerError> {
-        let db         = Arc::clone(&self.db);
-        let registry   = Arc::clone(&self.registry);
-        let cred_store = Arc::clone(&self.cred_store);
-        let event_sink = Arc::clone(&self.event_sink);
-        let jobs_map   = Arc::clone(&self.jobs);
-        let ports_map  = Arc::clone(&self.webhook_ports);
-        let wf_id      = workflow_id.to_string();
-        let env_allowlist = self.env_allowlist.clone();
-        let shell_exec_disabled = self.shell_exec_disabled;
-        let code_exec_disabled  = self.code_exec_disabled;
-        let database_exec_disabled = self.database_exec_disabled;
-        let caller_is_admin = self.caller_is_admin;
-        let code_sandbox_enabled = self.code_sandbox_enabled;
-        let code_max_memory_mb   = self.code_max_memory_mb;
-        let parallel_execution   = self.parallel_execution;
-        let max_concurrent_nodes = self.max_concurrent_nodes;
-        let server_max_duration_secs = self.server_max_duration_secs;
-        let file_sandbox_dir = self.file_sandbox_dir.clone();
-        let plugin_dir       = self.plugin_dir.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let run_semaphore = Arc::clone(&self.run_semaphore);
-        let shutting_down = Arc::clone(&self.shutting_down);
-        let active_runs   = Arc::clone(&self.active_runs);
-        let run_cancels   = Arc::clone(&self.run_cancels);
+        let wf_id = workflow_id.to_string();
+        let plugin_dir = self.plugin_dir.read().unwrap_or_else(|e| e.into_inner()).clone();
 
         let trigger = if let Some(t) = trigger_override {
             t
         } else {
-            let row = db.scheduler_get(&wf_id)
+            let row = self.db.scheduler_get(&wf_id)
                 .map_err(|e| SchedulerError::Other { message: e })?
                 .ok_or(SchedulerError::WorkflowNotFound)?;
             serde_json::from_str::<TriggerKind>(&row.trigger_kind)
@@ -501,7 +447,7 @@ impl SchedulerDaemon {
         };
 
         // Warn only: a job that runs a dangerous node type unattended must leave a trace.
-        let stored = db.load_workflow_json(&wf_id).and_then(|json| {
+        let stored = self.db.load_workflow_json(&wf_id).and_then(|json| {
             let json = json.ok_or_else(|| "workflow JSON not found".to_string())?;
             Workflow::from_json(&json).map_err(|e| e.to_string())
         });
@@ -525,24 +471,32 @@ impl SchedulerDaemon {
         }
 
         if let TriggerKind::Webhook { port, .. } = &trigger {
-            claim_webhook_port(&*db, &ports_map, &wf_id, *port)?;
+            claim_webhook_port(&*self.db, &self.webhook_ports, &wf_id, *port)?;
         }
 
         let exec_lock = Arc::clone(lock(&self.exec_locks).entry(wf_id.clone()).or_default());
+
+        let ctx = Arc::new(runner::JobContext {
+            workflow_id:   wf_id.clone(),
+            db:            Arc::clone(&self.db),
+            registry:      Arc::clone(&self.registry),
+            cred_store:    Arc::clone(&self.cred_store),
+            event_sink:    Arc::clone(&self.event_sink),
+            options:       self.options.clone(),
+            run_semaphore: Arc::clone(&self.run_semaphore),
+            shutting_down: Arc::clone(&self.shutting_down),
+            active_runs:   Arc::clone(&self.active_runs),
+            run_cancels:   Arc::clone(&self.run_cancels),
+        });
+        let jobs_map = Arc::clone(&self.jobs);
+        let ports_map = Arc::clone(&self.webhook_ports);
 
         // Held across the spawn so the task cannot look for its slot before it exists.
         let mut jobs = lock(&self.jobs);
         let handle = rt.spawn(async move {
             // Built inside the task: dropping a never-polled future must not lock `jobs`.
-            let _cleanup = SlotCleanup { jobs: jobs_map, ports: ports_map, wf_id: wf_id.clone() };
-            runner::run_job_loop(
-                wf_id, trigger, db, registry, cred_store,
-                event_sink, exec_lock, fire_immediately, env_allowlist,
-                shell_exec_disabled, code_exec_disabled, database_exec_disabled, caller_is_admin, code_sandbox_enabled,
-                code_max_memory_mb, parallel_execution, max_concurrent_nodes,
-                server_max_duration_secs, file_sandbox_dir, plugin_dir, run_semaphore,
-                shutting_down, active_runs, run_cancels,
-            ).await;
+            let _cleanup = SlotCleanup { jobs: jobs_map, ports: ports_map, wf_id };
+            runner::run_job_loop(ctx, trigger, exec_lock, fire_immediately, plugin_dir).await;
         });
         jobs.insert(workflow_id.to_string(), handle);
         Ok(())
@@ -559,13 +513,10 @@ impl SchedulerDaemon {
     /// Polls `active_runs` every 100 ms. Timeout is taken from `server_max_duration_secs`
     /// (the `--max-workflow-duration-secs` flag); defaults to 30 s when not set.
     /// On timeout, falls back to `stop_all()` so the process never hangs on SIGTERM.
-    ///
-    /// **Does not affect `stop_job` or `stop_all` semantics** — those remain immediate
-    /// hard-abort and are unchanged for the desktop Stop button and the API stop endpoint.
     pub async fn drain_all(&self) {
         use std::time::{Duration, Instant};
         self.shutting_down.store(true, Ordering::SeqCst);
-        let timeout = self.server_max_duration_secs
+        let timeout = self.options.server_max_duration_secs
             .map(Duration::from_secs)
             .unwrap_or(Duration::from_secs(30));
         let deadline = Instant::now() + timeout;
@@ -585,20 +536,21 @@ impl SchedulerDaemon {
         }
     }
 
+    fn set_stopped(&self, workflow_id: &str) {
+        let result = self.db.scheduler_set_status(workflow_id, "stopped");
+        runner::warn_on_write_error(result, "job status", workflow_id);
+    }
+
+    fn clear_next_run(&self, workflow_id: &str) {
+        let result = self.db.scheduler_clear_next_run(workflow_id);
+        runner::warn_on_write_error(result, "next run time", workflow_id);
+    }
+
     fn emit_stopped(&self, workflow_id: &str, row: Option<&ScheduledJobRow>) {
-        let payload = SchedulerStatusEvent {
-            workflow_id:   workflow_id.to_string(),
-            workflow_name: row.map_or_else(|| workflow_id.to_string(), |r| r.workflow_name.clone()),
-            status:        "stopped".to_string(),
-            run_count:     row.map_or(0, |r| r.run_count),
-            last_run_at:   row.and_then(|r| r.last_run_at.clone()),
-            next_run_at:   None,
-            last_error:    None,
-            trigger_type:  row.and_then(|r| r.trigger_type()),
-            last_result:   None,
-        };
-        self.event_sink.emit("scheduler-status",
-            serde_json::to_value(payload).unwrap_or_default());
+        runner::emit_status(&self.event_sink, SchedulerStatusEvent {
+            last_run_at: row.and_then(|r| r.last_run_at.clone()),
+            ..runner::status_event(workflow_id, row, "stopped")
+        });
     }
 }
 
@@ -977,9 +929,9 @@ mod tests {
     #[test]
     fn server_max_duration_is_clamped_to_the_executor_range() {
         let daemon = || daemon(MockDb::default());
-        assert_eq!(daemon().with_server_max_duration_secs(Some(u64::MAX)).server_max_duration_secs, Some(86400));
-        assert_eq!(daemon().with_server_max_duration_secs(Some(1)).server_max_duration_secs, Some(10));
-        assert_eq!(daemon().with_server_max_duration_secs(None).server_max_duration_secs, None);
+        assert_eq!(daemon().with_server_max_duration_secs(Some(u64::MAX)).options.server_max_duration_secs, Some(86400));
+        assert_eq!(daemon().with_server_max_duration_secs(Some(1)).options.server_max_duration_secs, Some(10));
+        assert_eq!(daemon().with_server_max_duration_secs(None).options.server_max_duration_secs, None);
     }
 
     #[test]

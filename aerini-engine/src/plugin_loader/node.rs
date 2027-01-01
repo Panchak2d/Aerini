@@ -63,47 +63,16 @@ pub(super) enum NodeBackend {
     Trigger { pre: TriggerPre },
 }
 
-/// A node implementation backed by a WASM component.
+/// A node backed by a WASM component.
 ///
-/// Registered in [`NodeRegistry`] identically to built-in nodes and appears in the
-/// UI palette via the cached [`NodeDescriptor`](crate::node::NodeDescriptor) with
-/// no frontend changes required.
+/// Each `execute()` creates a fresh `Store` inside `spawn_blocking` and drops it there.
+/// Config and credentials go in `NodeInput.params` (kept for existing plugins) and
+/// secrets also in `NodeInput.credentials`. `NodeOutput.data` that is not valid JSON
+/// fails the node (`wasm_invalid_output`).
 ///
-/// # Execution isolation
-///
-/// Each `execute()` call creates a fresh [`wasmtime::Store<PluginState>`] from the
-/// shared engine and the pre-compiled [`wit::AeriniNodePre`]. The `Store` is created
-/// and consumed entirely within a `spawn_blocking` closure — it never crosses an
-/// `await` point and is dropped at the end of the call.
-///
-/// # Input serialization
-///
-/// The executor provides `input.input` as a merged JSON object (config + resolved
-/// credentials). This is serialized to `Vec<wit::Param>` key-value pairs and passed
-/// to the plugin as `NodeInput.params` -- kept for backward compatibility with
-/// existing plugins. The same resolved secrets are also passed separately, keyed
-/// by config field name, as `NodeInput.credentials`, via `input.resolved_credentials`.
-///
-/// # Output deserialization
-///
-/// `NodeOutput.data` is a JSON string. On success it is parsed to `serde_json::Value`;
-/// a parse failure is treated as a genuine, logged node failure (`wasm_invalid_output`),
-/// not silently substituted with empty output.
-///
-/// # Static string fields
-///
-/// `type_id`, `display_name`, `icon`, `author`, and `version` are [`Box::leak`]ed
-/// once at load time. This is a bounded, intentional leak: plugins are loaded
-/// once at process start and never unloaded.
-///
-/// # Storage
-///
-/// `storage`, if present (see [`PluginLoader::plugin_storage`]), backs the
-/// optional WIT `storage` import — scoped by this node's own `type_id` at
-/// each `execute()` call (`wit/node.wit`'s `interface storage` doc comment
-/// covers the scoping choice). `None` means the storage database for this
-/// plugin's directory failed to open; every `storage.*` guest call then
-/// degrades per that same doc comment rather than failing the node.
+/// The descriptor strings are leaked once at load; plugins are never unloaded.
+/// `storage` is `None` if its database failed to open, and guest calls then degrade as
+/// `wit/node.wit` describes.
 pub struct WasmPluginNode {
     /// Pre-compiled component with import-satisfaction already verified, on
     /// whichever engine can host it. `Clone + Send + Sync`. Re-instantiated per

@@ -39,35 +39,12 @@ fn category_to_node_type(category: &str, type_id_for_log: &str) -> NodeType {
 impl PluginLoader {
     /// Load a single WASM plugin from `path`.
     ///
-    /// Steps:
-    /// 0. Check the signature sidecar, if any (see
-    ///    [`verify_signature`](Self::verify_signature)) — a file whose
-    ///    content doesn't match its declared hash, or whose signature
-    ///    doesn't verify, is rejected outright
-    ///    (→ [`PluginLoadError::SignatureRejected`]) before any compilation
-    ///    is attempted. Unsigned, unrecognized-format, and validly-signed
-    ///    files all proceed normally — publisher-key pinning/trust is a
-    ///    desktop-UI concern layered on top, not enforced here.
-    /// 1. Read the file (→ [`PluginLoadError::Io`] on failure).
-    /// 2. Compile to a component (→ [`PluginLoadError::WasmCompile`] on failure).
-    /// 3. Build a linker with full WASIp2 + HTTP + `storage` and pre-instantiate
-    ///    (→ [`PluginLoadError::WasmLink`] on failure).
-    /// 4. Detect whether the component exports `aerini-node` or
-    ///    `aerini-node-with-metadata` (→ [`PluginLoadError::MissingInterface`]
-    ///    if neither).
-    /// 5. Call `describe()` (and `describe-metadata()`, when exported) once to
-    ///    populate the [`NodeDescriptor`](crate::node::NodeDescriptor). A plugin
-    ///    that doesn't export `metadata` gets the host defaults from
-    ///    `wit/node.wit`'s doc comment: empty author, `"1.0.0"` version, no icon.
-    /// 6. Open (or reuse) this plugin's directory's storage database (see
-    ///    [`PluginLoader::plugin_storage`]) — never fails the load; a plugin
-    ///    whose storage database couldn't be opened just gets `storage: None`.
-    /// 7. Probe whether the same file also exports `aerini-node-with-trigger`
-    ///    (see [`PluginLoader::probe_trigger_capable`]) — type-level only, no
-    ///    guest code runs; never fails the load.
-    ///
-    /// The describe result is cached in [`WasmPluginNode`] for the lifetime
-    /// of the process — it is never called again after load time.
+    /// A signature sidecar that does not match or verify rejects the file before
+    /// compilation; unsigned files load (publisher trust is enforced by the desktop UI).
+    /// The file is then compiled, linked, checked for `aerini-node` or
+    /// `aerini-node-with-metadata`, and described once; the result is cached in
+    /// [`WasmPluginNode`]. Opening storage and probing for trigger support never fail
+    /// the load.
     pub fn load_plugin(&self, path: &Path) -> Result<Arc<dyn Node>, PluginLoadError> {
         self.require_acceptable_signature(path)?;
 

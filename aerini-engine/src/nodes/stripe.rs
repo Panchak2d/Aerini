@@ -132,43 +132,14 @@ impl Node for StripeNode {
     }
 }
 
-/// Derive the `Idempotency-Key` header value for a `create_payment_intent` call.
+/// `Idempotency-Key` for `create_payment_intent`.
 ///
-/// Must be stable across `execute_with_retry`'s clone-and-retry of one
-/// invocation (same `execution_id`, `node_id`, and resolved params on every
-/// attempt — see `executor/mod.rs::execute_with_retry`), but distinct across
-/// genuinely separate invocations. Two invocation shapes share `execution_id`
-/// and `node_id` yet must still get different keys: loop iterations of this
-/// same node (typically resolve a different amount/currency/description per
-/// item) and separate scheduled runs of the same node (get a fresh
-/// `execution_id` per run — see `context.rs`). Combining
-/// `execution_id + node_id + amount + currency + description` satisfies both.
+/// A caller-supplied key wins. Otherwise the key covers `execution_id`, `node_id`,
+/// amount, currency, description and `loop_iteration`: stable across
+/// `execute_with_retry` retries, distinct across runs and loop iterations. Without the
+/// iteration, two identical charges in a loop would collapse into one PaymentIntent.
 ///
-/// A caller-supplied key always takes precedence (Stripe's own recommended
-/// pattern — tie it to an order/cart ID) and is never combined with
-/// `loop_iteration` — an explicit caller value is the user's own choice to
-/// make unique (typically via a `{{...}}` expression resolving per-item
-/// data), matching this key's existing "caller value overrides everything
-/// else" contract. Either way the result is hashed through blake3 (already a
-/// workspace dependency, same idiom as `database/pool.rs`) so the header
-/// value is always a fixed-length ASCII hex string, regardless of what raw
-/// text the description or a caller-supplied key contain — raw text could
-/// otherwise fail reqwest's `HeaderValue` conversion (e.g. an embedded
-/// newline).
-///
-/// `execution_id + node_id + amount + currency + description` alone does
-/// not guarantee distinctness across iterations of a loop body
-/// containing this node — two iterations can resolve identical
-/// amount/currency/description (e.g. charging the same flat fee to N
-/// different customers, where only an upstream node's customer id differs
-/// and that id never enters this key). Without a per-iteration signal, that
-/// collision makes Stripe treat the second charge as a retry of the first
-/// and silently return the first PaymentIntent instead of creating a new
-/// one — a real charge silently never happens. `loop_iteration` is
-/// `Some(i)` (the current 0-based loop-body iteration) when this node
-/// executes inside a Loop, sourced from `__loop_iteration_index`
-/// (`executor/mod.rs::build_input`); folding it into the key material closes
-/// the collision instead of relying on the other fields happening to differ.
+/// Hashed with blake3 so any input yields a valid `HeaderValue`.
 fn resolve_idempotency_key(
     caller_supplied: Option<&str>,
     execution_id: &str,

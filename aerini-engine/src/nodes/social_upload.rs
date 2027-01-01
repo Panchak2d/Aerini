@@ -1,32 +1,14 @@
 // Social Upload Node
 //
-// Uploads media contract files to YouTube, Instagram, or TikTok.
+// Uploads media contract files to YouTube, Instagram or TikTok.
 //
-// Behavior:
-//   - Every input is validated before any sign-in starts: platform, title,
-//     privacy, client id and secret, and each file entry. A bad value fails
-//     fast instead of opening a browser first.
-//   - Instagram publishes from a public http(s) URL given as the file's
-//     `data`; base64 data cannot be sent to it.
-//   - TikTok uploads in 10 MB chunks (the API's minimum is 5 MB); files under
-//     10 MB go up as a single chunk. A chunk is retried up to 3 times for a
-//     network error, 408, 429 or 5xx; any other 4xx fails at once.
-//   - YouTube uses the resumable protocol with the whole file in one request.
-//   - Request timeouts scale with the amount of data sent.
-//   - The node fails when no file was uploaded. When some files uploaded and
-//     others failed, it succeeds and lists the failures in `errors`.
-//   - OAuth is handled by oauth_listener on fixed port 42069.
-//
-// Endpoints:
-//   YouTube:   POST https://www.googleapis.com/upload/youtube/v3/videos
-//                   ?uploadType=resumable&part=snippet,status  (Location header),
-//              then PUT the bytes to that session URL
-//   Instagram: GET  https://graph.instagram.com/{version}/me
-//              POST {graph}/{profile_id}/media, GET {graph}/{container}?fields=status_code,
-//              POST {graph}/{profile_id}/media_publish
-//   TikTok:    POST https://open.tiktokapis.com/v2/post/publish/video/init/
-//              PUT  {upload_url}  (returned by init, Content-Range per chunk)
-//              POST https://open.tiktokapis.com/v2/post/publish/status/fetch/
+// - All inputs are validated before sign-in, so a bad value never opens a browser.
+// - Instagram needs a public http(s) URL as the file's `data`, not base64.
+// - TikTok uploads in 10 MB chunks; network errors, 408, 429 and 5xx are retried
+//   up to 3 times.
+// - YouTube uses the resumable protocol with the whole file in one request.
+// - The node fails only when no file uploaded; partial failures are listed in `errors`.
+// - Sign-in and token storage live in oauth_listener.
 
 use async_trait::async_trait;
 use once_cell::sync::Lazy;
@@ -383,7 +365,10 @@ impl Node for SocialUploadNode {
             Err(e) => return NodeOutput::failure(e),
         };
 
-        let tokens = match oauth_listener::get_tokens(plan.platform.key(), &plan.client_id, &plan.client_secret).await {
+        let allow_sign_in = !input.context.metadata.get(oauth_listener::SIGN_IN_DISABLED_KEY)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let tokens = match oauth_listener::get_tokens(plan.platform.key(), &plan.client_id, &plan.client_secret, allow_sign_in).await {
             Ok(t) => t,
             Err(e) => return NodeOutput::failure(e),
         };
@@ -1609,10 +1594,8 @@ mod tests {
         assert_eq!(err.message, "a.mp4: m because do this");
     }
 
-    /// Minimal hand-rolled `Subscriber` that records every event's fields as
-    /// one `"name=value "`-pair string per event. `aerini-engine` depends on
-    /// `tracing` (Cargo.toml:56) but not `tracing-subscriber`, so this avoids
-    /// adding a dev-dependency just to capture a `warn!` line in a test.
+    /// Records each event's fields as one `"name=value "` string, which avoids a
+    /// `tracing-subscriber` dev-dependency.
     #[derive(Default)]
     struct CapturingSubscriber {
         events: Arc<Mutex<Vec<String>>>,
@@ -1644,9 +1627,6 @@ mod tests {
         }
     }
 
-    // The bug this guard exists for: a publish session dropped before
-    // disarm() runs (workflow cancellation, panic, early return) must leave
-    // a trail, since TikTok has no abort endpoint to call instead.
     #[test]
     fn publish_id_guard_warns_on_drop_when_not_disarmed() {
         let subscriber = CapturingSubscriber::default();

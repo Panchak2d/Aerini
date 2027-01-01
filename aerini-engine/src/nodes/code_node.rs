@@ -44,30 +44,21 @@ static SANDBOX_VERIFIED: AtomicBool = AtomicBool::new(false);
 /// is drained and a failing script's last stderr lines always arrive.
 const STDIO_BLOCKING: &str = "for (const s of [process.stdout, process.stderr]) { try { s._handle?.setBlocking?.(true); } catch {} }\n";
 
-/// Script text injected ahead of user code when sandbox mode is active. It is the same on every
-/// platform: it travels over stdin with the script, so there is no temp file, file URL or path quoting.
+/// Prelude injected ahead of user code in sandbox mode. It is sent over stdin, so
+/// there is no temp file or path quoting.
 ///
-/// Blocked builtins, by `import`, `import()` and `process.getBuiltinModule()`: `child_process`, `fs`,
-/// `net`, `http*`, `dgram`, `dns`, `os`, `cluster`, `worker_threads`, `vm`, `repl`, `domain`, `tls`,
-/// `wasi`, `trace_events`, `sqlite` and `test` reach subprocesses, files and raw sockets.
-/// `module` hands back `createRequire()`, a `require()` that reaches every other entry. `v8` writes
-/// heap snapshots to any path. `inspector` runs code through a debugger session, bypassing
-/// `--disallow-code-generation-from-strings`. The resolve hook judges both the specifier and the
-/// resolved `node:` URL, so alternate spellings cannot slip past a name match. Every builtin whose id
-/// starts with `_` is blocked as well: `_http_server`, `_http_client`, `_tls_wrap` and the other legacy
-/// aliases load the same network code as `http` and `tls` under another name.
+/// The resolve hook checks both the specifier and the resolved `node:` URL, for
+/// `import`, `import()` and `process.getBuiltinModule()`. Less obvious blocks:
+/// `module` (`createRequire()` reaches everything), `v8` (writes heap snapshots),
+/// `inspector` (bypasses `--disallow-code-generation-from-strings`) and every `_*`
+/// builtin (legacy aliases of `http` and `tls`).
 ///
-/// `fetch`, `WebSocket` and `XMLHttpRequest` are globals that reach the network without an import.
-/// `process.binding()`, `process._linkedBinding()` and `process.dlopen()` return raw internal
-/// bindings or native addons, so they are deleted rather than name-filtered, as are `process.kill`
-/// and `process.report`.
+/// Network globals and the raw-binding functions on `process` are deleted, since no
+/// import hook sees them. `registerHooks` stays scoped to a block so user code cannot
+/// reach it.
 ///
-/// The hooks are registered inside a block so no binding for `registerHooks` is left in scope for
-/// user code, and `module` itself is unreachable from the script.
-///
-/// Node's permission model (`--permission`, see `apply_sandbox_flags`) enforces the file system,
-/// child process, worker, native addon and WASI limits again in Node itself. It does not restrict
-/// the network, which is why the import and global blocks above remain.
+/// Node's `--permission` model (`apply_sandbox_flags`) does not restrict the network,
+/// so the blocks here are still required.
 const SANDBOX_PRELUDE: &str = r#"{
   const blockedModules = new Set([
     'child_process', 'fs', 'fs/promises', 'net', 'http', 'https', 'http2', 'dgram',

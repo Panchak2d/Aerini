@@ -19,7 +19,7 @@ import { escapeHtml } from "../utils";
 import { getNodeDescriptor, isUnregisteredNodeType } from "../canvas/node-registry";
 import { closeExpressionPicker } from "../expression-picker";
 import {
-  mk, mkSection, mkField,
+  mk, mkSection, mkField, bindNumberInput,
   type ExtensionContext, type NodeConfigExtension,
 } from "../node-configs/popover-utils";
 import { renderScheduleFields }      from "../node-configs/schedule-config";
@@ -37,6 +37,7 @@ import {
   getCredentialFieldKeys, renderConfigFieldsLoop, renderCredentialSection,
   isGenericallyEditable, storedValueFitsField, AI_NODE_IDS, type PropSchema,
 } from "./field-renderer";
+import { disposeExpressionUi } from "./expression-field";
 
 // ── Extension registry ────────────────────────────────────────────────────────
 
@@ -198,7 +199,7 @@ export async function showPopover(
   }
   const props   = rawProps as Record<string, PropSchema>;
 
-  //  pre-fill model/base_url/provider from a saved credential's metadata,
+  // Pre-fill model/base_url/provider from a saved credential's metadata,
   // but only into fields that exist on this node and only when currently
   // blank — never overwrite a value the user already set. For enum fields
   // (provider), only fill if the metadata value is an actual option for THIS
@@ -412,16 +413,13 @@ export async function showPopover(
   advanced.appendChild(advancedTitle);
   advanced.appendChild(mkField("Tries", () => {
     const inp = mk<HTMLInputElement>("input");
-    inp.type = "number"; inp.min = "1"; inp.max = String(MAX_RETRY_ATTEMPTS); inp.autocomplete = "off";
+    inp.type = "number"; inp.autocomplete = "off";
     inp.value = String(node.data.retry.max_attempts);
-    inp.addEventListener("input", () => {
-      const v = parseInt(inp.value, 10);
-      if (isNaN(v) || v < 1) return;
-      const capped = Math.min(v, MAX_RETRY_ATTEMPTS);
-      if (capped !== v) inp.value = String(capped);
-      node.data.retry.max_attempts = capped;
+    bindNumberInput(inp, 1, MAX_RETRY_ATTEMPTS, (v) => {
+      if (v === undefined) return;
+      node.data.retry.max_attempts = Math.trunc(v);
       onChange();
-    });
+    }, () => node.data.retry.max_attempts);
     return inp;
   }, "How many times to try if this step fails. 1 = don't retry."));
   body.appendChild(advanced);
@@ -474,6 +472,8 @@ export async function showPopover(
 
   // Close on Esc
   const onEsc = (e: KeyboardEvent) => {
+    // An open Describe panel takes its own Escape.
+    if (e.target instanceof Element && e.target.closest(".field-describe-panel")) return;
     if (e.key === "Escape" && !isConfirmOpen()) {
       if (exitPointModeOnEscape() || cancelFieldWireDrag()) return;
       closePopover();
@@ -489,6 +489,7 @@ export async function showPopover(
     document.removeEventListener("keydown", onEsc, true);
     document.removeEventListener("mousedown", onOutside, true);
     disarmPointMode();
+    disposeExpressionUi();
     (canvasEl as unknown as { __canvas?: { setRefHighlights?: (m: null, id: null) => void } }).__canvas?.setRefHighlights?.(null, null);
     for (const hook of closeHooks) hook();
   };
